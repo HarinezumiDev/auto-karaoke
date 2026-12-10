@@ -1,0 +1,1031 @@
+const $ = (s) => document.querySelector(s);
+const id = new URLSearchParams(location.search).get("id");
+if (!id) location.href = "/";
+
+const api = {
+  async req(method, path, body, isForm = false) {
+    const r = await fetch(`/api${path}`, {
+      method,
+      body: isForm ? body : body ? JSON.stringify(body) : undefined,
+      headers: body && !isForm ? { "Content-Type": "application/json" } : {},
+    });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    return r.status === 204 ? null : r.json();
+  },
+  get: (p) => api.req("GET", p),
+  post: (p, b) => api.req("POST", p, b),
+  patch: (p, b) => api.req("PATCH", p, b),
+  del: (p) => api.req("DELETE", p),
+};
+
+function toast(msg, err = false) {
+  let el = document.querySelector(".toast");
+  if (!el) { el = document.createElement("div"); el.className = "toast"; document.body.appendChild(el); }
+  el.textContent = msg; el.classList.toggle("error", err); el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 4000);
+}
+const fmt = (ms) => ms ? `${Math.floor(ms / 60000)}:${String(Math.round(ms / 1000) % 60).padStart(2, "0")}` : "";
+const fmtT = (sec) => (isFinite(sec) && sec > 0) ? fmt(sec * 1000) : "0:00";
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const ICONS = {
+  play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>',
+  dl: '<svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>',
+};
+
+let project = null;
+const player = $("#player");
+
+// ================= setup =================
+
+async function load() {
+  const { project: p } = await api.get(`/projects/${id}`);
+  project = p;
+  $("#title").textContent = p.title || p.id.slice(0, 8);
+  document.title = `${p.title || "project"} — auto-karaoke`;
+  $("#meta-artist").value = p.artist || "";
+  $("#meta-title").value = p.title || "";
+  $("#lyr-artist").value = p.artist || "";
+  $("#lyr-title").value = p.title || "";
+  renderBadges();
+  renderSources();
+  await loadLyrics();
+  await renderSubs();
+  renderPerfSetup();
+  applyPerfAccent();
+  maybeAutoTheme();
+  ensureSpeakerTheme();
+  renderLocalTakes();
+  renderTakes();
+  renderMixes();
+}
+
+function renderBadges() {
+  const b = $("#badges");
+  const items = [];
+  if (project.working_audio) items.push(["audio", 1]);
+  if (project.instrumental) items.push(["stems", 1]);
+  if (project.vocals) items.push(["vocals stem", 1]);
+  if (project.lyrics_file) items.push(["lyrics", 1]);
+  if (project.subtitles_file) items.push(["subtitles", 1]);
+  b.innerHTML = items.map(([t]) => `<span class="badge on">${t}</span>`).join("");
+}
+
+function fileUrl(rel) { return `/api/projects/${id}/files/${rel}`; }
+
+function setPlayerSource(v) {
+  const rel = v === "working" ? project.working_audio : project[v];
+  if (rel) player.src = fileUrl(rel);
+}
+
+function renderSources() {
+  const sel = $("#source-select");
+  const has = { working: !!project.working_audio, instrumental: !!project.instrumental, vocals: !!project.vocals };
+  [...sel.options].forEach((o) => { o.disabled = !has[o.value]; });
+  if (!has[sel.value]) sel.value = has.working ? "working" : has.instrumental ? "instrumental" : "vocals";
+  const src = has[sel.value] ? sel.value : null;
+  if (src) player.src = fileUrl(project[src === "working" ? "working_audio" : src]);
+  $("#sep-btn").disabled = !project.working_audio;
+  $("#sep-btn").textContent = project.instrumental ? "Re-separate" : "Separate stems";
+  $("#start-karaoke").disabled = !project.working_audio;
+  sel._ddSync?.();
+}
+
+$("#source-select").addEventListener("change", () => setPlayerSource($("#source-select").value));
+$("#meta-save").addEventListener("click", async () => {
+  try {
+    await api.patch(`/projects/${id}`, { title: $("#meta-title").value, artist: $("#meta-artist").value });
+    toast("Saved"); load();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- pipeline jobs ----
+
+function watchJob(jobId, bar, onDone) {
+  bar.hidden = false;
+  const fill = bar.querySelector("div");
+  const es = new EventSource(`/api/jobs/events?job_id=${jobId}`);
+  es.addEventListener("job", (ev0) => {
+    const ev = JSON.parse(ev0.data);
+    if (ev.update.type === "progress") {
+      fill.style.width = `${Math.round(ev.update.progress * 100)}%`;
+      $("#job-status").textContent = ev.update.stage;
+    } else if (ev.update.type === "done") {
+      es.close(); bar.hidden = true; $("#job-status").textContent = "";
+      toast("Done"); onDone && onDone();
+    } else if (ev.update.type === "error") {
+      es.close(); bar.hidden = true;
+      $("#job-status").textContent = "";
+      toast(`Job failed: ${ev.update.error}`, true);
+    }
+  });
+}
+
+$("#sep-btn").addEventListener("click", async () => {
+  try {
+    const { job_id } = await api.post(`/projects/${id}/separate`, { quality: $("#quality").value });
+    watchJob(job_id, $("#sep-progress"), () => load());
+  } catch (e) { toast(e.message, true); }
+});
+
+$("#asr-btn").addEventListener("click", async () => {
+  const body = {
+    model: $("#asr-model").value,
+    device: $("#asr-device").value,
+    diarize: $("#asr-diarize").checked,
+  };
+  try {
+    const { job_id } = await api.post(`/projects/${id}/transcribe`, body);
+    watchJob(job_id, $("#asr-progress"), async () => { await load(); });
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- subtitles ----
+
+async function renderSubs() {
+  const info = $("#subs-info");
+  const exports = $("#subs-exports");
+  if (!project.subtitles_file) { info.textContent = ""; exports.hidden = true; return; }
+  try {
+    const data = await api.get(`/projects/${id}/files/subtitles.json`);
+    const segs = data.segments || [];
+    const spk = data.speakers?.length ? `, ${data.speakers.length} speakers` : "";
+    info.textContent = `${segs.length} segments${spk} (model: ${data.model || "?"})`;
+    exports.hidden = false;
+    exports.querySelectorAll("a.badge").forEach((a) => { a.href = `/api/projects/${id}/subtitles?format=${a.dataset.fmt}`; });
+  } catch { info.textContent = "subtitles file missing"; }
+}
+$("#subs-as-lyrics").addEventListener("click", async () => {
+  try {
+    const r = await api.post(`/projects/${id}/subtitles/as-lyrics`);
+    toast(`ASR lyrics saved (${r.words} words)`);
+    load();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- lyrics ----
+
+let lyricWords = null, lyricLines = null, lyricSpeakers = [];
+
+function buildLines(words) {
+  const lines = [];
+  let cur = null, lastEnd = -1, len = 0;
+  const flush = () => { if (cur) { lines.push(cur); cur = null; len = 0; } };
+  for (const w of words) {
+    // Line-timed sources (LRC) already carry real line boundaries — keep them atomic.
+    if (w.line_timed) {
+      flush();
+      lines.push({ start: w.start, words: [w] });
+      lastEnd = w.end;
+      continue;
+    }
+    // Real line boundaries come from the source (line_start flag / line_timed
+    // words). The length cap is only a safety net — font size auto-fits anyway.
+    const needBreak = w.line_start || w.start - lastEnd > 0.8 || (cur && len + w.text.length + 1 > 110);
+    if (cur && needBreak) flush();
+    if (!cur) cur = { start: w.start, words: [] };
+    cur.words.push(w);
+    len += w.text.length + 1;
+    lastEnd = w.end;
+  }
+  flush();
+  return lines;
+}
+
+async function loadLyrics() {
+  lyricWords = null; lyricLines = null; lyricSpeakers = [];
+  $("#lyr-clear").hidden = true;
+  $("#lyr-status").textContent = "";
+  renderSpeakerColors();
+  if (!project.lyrics_file) {
+    $("#lyr-status").textContent = "No lyrics — find some above.";
+    return;
+  }
+  try {
+    const data = await api.get(`/projects/${id}/files/lyrics.json`);
+    lyricWords = data.words || [];
+    lyricLines = buildLines(lyricWords);
+    lyricSpeakers = [...new Set(lyricWords.map((w) => w.speaker).filter(Boolean))].sort();
+    $("#lyr-clear").hidden = false;
+    $("#lyr-status").textContent = `Lyrics: ${data.provider || "?"} · ${lyricWords.length} words${lyricSpeakers.length ? ` · ${lyricSpeakers.length} speakers` : ""}`;
+    renderSpeakerColors();
+  } catch {
+    $("#lyr-status").textContent = "Lyrics file missing.";
+  }
+}
+
+const SPEAKER_PALETTE = ["#ff2b2b", "#2f7bff", "#22c55e", "#ff9f1c", "#a855f7", "#00c2ff", "#ff5cb1", "#8aff0a"];
+
+function speakerColorMap() {
+  const saved = project.karaoke_theme?.speakers || {};
+  const accent = project.karaoke_theme?.accent || "#ff2b2b";
+  const map = {};
+  lyricSpeakers.forEach((sp, i) => {
+    map[sp] = saved[sp] || SPEAKER_PALETTE[i % SPEAKER_PALETTE.length] || accent;
+  });
+  return map;
+}
+
+function renderSpeakerColors() {
+  const box = $("#speaker-colors");
+  box.innerHTML = "";
+  box.hidden = lyricSpeakers.length === 0;
+  const colors = speakerColorMap();
+  for (const sp of lyricSpeakers) {
+    const wrap = document.createElement("label");
+    wrap.className = "chk";
+    wrap.innerHTML = `<span class="meta">${esc(sp)}</span><input type="color" value="${colors[sp]}" data-spk="${esc(sp)}">`;
+    wrap.querySelector("input").addEventListener("input", (e) => {
+      colors[sp] = e.target.value;
+      saveKaraokeTheme({ speakers: colors });
+    });
+    box.appendChild(wrap);
+  }
+}
+
+let lyrResults = [], lyrSel = -1;
+
+function timingInfo(r) {
+  const ws = r.words || [];
+  const voices = new Set(ws.map((w) => w.speaker).filter(Boolean)).size;
+  if (!ws.length) return { label: "no timing", rank: 0, words: 0, voices };
+  if (ws.every((w) => w.line_timed)) return { label: "line timing", rank: 1, words: ws.length, voices };
+  const avgDur = ws.reduce((a, w) => a + (w.end - w.start), 0) / ws.length;
+  const avgLen = ws.reduce((a, w) => a + w.text.length, 0) / ws.length;
+  const parts = [avgDur < 0.3 || avgLen <= 3 ? "syllable timing" : "word timing"];
+  return { label: parts.join(" · "), rank: 2, words: ws.length, dur: ws[ws.length - 1].end - ws[0].start, voices };
+}
+
+function renderLyrResults() {
+  const ul = $("#lyr-results");
+  ul.innerHTML = "";
+  lyrResults.forEach(({ r, info }, i) => {
+    const li = document.createElement("li");
+    li.className = "lyr-item" + (i === lyrSel ? " sel" : "");
+    const stats = [`${info.words} words`];
+    if (info.dur) stats.push(fmt(info.dur * 1000));
+    li.innerHTML = `
+      <div class="li-main">
+        <div class="li-badges">
+          <span class="badge on">${esc(r.provider)}</span>
+          <span class="badge ${info.rank === 2 ? "on" : ""}">${esc(info.label)}</span>
+          ${info.voices > 1 ? `<span class="badge on">${info.voices} voices</span>` : ""}
+        </div>
+        <div class="li-prev">${r.preview.slice(0, 2).map(esc).join("<br>") || "(no preview)"}</div>
+        <div class="meta">${stats.join(" · ")}</div>
+      </div>`;
+    li.addEventListener("click", () => {
+      lyrSel = i;
+      renderLyrResults();
+      $("#lyr-use").disabled = false;
+    });
+    ul.appendChild(li);
+  });
+}
+
+$("#lyr-search").addEventListener("click", async () => {
+  const artist = $("#lyr-artist").value.trim();
+  const title = $("#lyr-title").value.trim();
+  if (!title) { toast("Title required", true); return; }
+  $("#lyr-status").textContent = "Searching…";
+  $("#lyr-results").innerHTML = "";
+  $("#lyr-use").disabled = true;
+  lyrResults = []; lyrSel = -1;
+  try {
+    const { results } = await api.post("/lyrics/lookup", { artist, title });
+    if (!results.length) { $("#lyr-status").textContent = "No timed lyrics found."; return; }
+    // Best timings first: word/syllable-level > line-level; provider priority breaks ties.
+    lyrResults = results
+      .map((r) => ({ r, info: timingInfo(r) }))
+      .sort((a, b) => b.info.rank - a.info.rank);
+    $("#lyr-status").textContent = `${results.length} result(s) — click one, then Use selected`;
+    renderLyrResults();
+  } catch (e) { $("#lyr-status").textContent = ""; toast(e.message, true); }
+});
+
+$("#lyr-use").addEventListener("click", async () => {
+  if (lyrSel < 0 || !lyrResults[lyrSel]) return;
+  const { r } = lyrResults[lyrSel];
+  try {
+    await api.post(`/projects/${id}/lyrics`, { provider: r.provider, words: r.words });
+    toast("Lyrics saved"); load();
+  } catch (e) { toast(e.message, true); }
+});
+$("#lyr-clear").addEventListener("click", async () => { await api.del(`/projects/${id}/lyrics`); load(); });
+
+// ---- performance settings ----
+
+let lyricAnim = localStorage.getItem("ak-lyrics-anim") || "apple";
+
+function renderPerfSetup() {
+  const kt = project.karaoke_theme || {};
+  $("#perf-accent").value = kt.accent || "#ff2b2b";
+  $("#record-on-start").checked = !!project.record_on_start;
+  document.querySelectorAll("#perf-setup [data-acc]").forEach((s) => {
+    s.classList.toggle("active", s.dataset.acc === $("#perf-accent").value);
+  });
+  document.querySelectorAll(".anim-btn").forEach((b) => {
+    b.classList.toggle("sel", b.dataset.anim === lyricAnim);
+  });
+}
+
+document.querySelectorAll(".anim-btn").forEach((b) => {
+  b.addEventListener("click", () => {
+    lyricAnim = b.dataset.anim;
+    localStorage.setItem("ak-lyrics-anim", lyricAnim);
+    perfView.dataset.anim = lyricAnim;
+    document.querySelectorAll(".anim-btn").forEach((x) => x.classList.toggle("sel", x === b));
+    b.classList.remove("play");
+    void b.offsetWidth;
+    b.classList.add("play");
+    setTimeout(() => b.classList.remove("play"), 2000);
+  });
+});
+
+async function saveKaraokeTheme(patchObj) {
+  const kt = { ...(project.karaoke_theme || {}), ...patchObj };
+  try {
+    await api.patch(`/projects/${id}`, { karaoke_theme: kt });
+    project.karaoke_theme = kt;
+  } catch (e) { toast(e.message, true); }
+}
+
+$("#perf-accent").addEventListener("input", (e) => {
+  const v = e.target.value;
+  saveKaraokeTheme({ accent: v });
+  applyPerfAccent();
+});
+document.querySelectorAll("#perf-setup [data-acc]").forEach((s) => {
+  s.addEventListener("click", () => {
+    $("#perf-accent").value = s.dataset.acc;
+    saveKaraokeTheme({ accent: s.dataset.acc });
+    applyPerfAccent();
+  });
+});
+$("#record-on-start").addEventListener("change", async (e) => {
+  try { await api.patch(`/projects/${id}`, { record_on_start: e.target.checked }); project.record_on_start = e.target.checked; }
+  catch (err) { toast(err.message, true); }
+});
+
+function applyPerfAccent() {
+  const accent = project.karaoke_theme?.accent || "#ff2b2b";
+  // Apply globally so the whole UI (setup + perf) follows the song color.
+  const root = document.documentElement;
+  root.style.setProperty("--accent", accent);
+  root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accent} 14%, transparent)`);
+  root.style.setProperty("--glow", `color-mix(in srgb, ${accent} 45%, transparent)`);
+  document.querySelectorAll("#perf-setup [data-acc]").forEach((s) => s.classList.toggle("active", s.dataset.acc === accent));
+}
+
+// ---- local takes (IndexedDB) ----
+
+const IDB_NAME = "ak-local", IDB_STORE = "takes";
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(IDB_NAME, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(IDB_STORE, { keyPath: "key" });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbAll() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const r = db.transaction(IDB_STORE).objectStore(IDB_STORE).getAll();
+    r.onsuccess = () => res(r.result || []);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbPut(rec) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const r = db.transaction(IDB_STORE, "readwrite").objectStore(IDB_STORE).put(rec);
+    r.onsuccess = () => res();
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbDel(key) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const r = db.transaction(IDB_STORE, "readwrite").objectStore(IDB_STORE).delete(key);
+    r.onsuccess = () => res();
+    r.onerror = () => rej(r.error);
+  });
+}
+const takeKey = (takeId) => `${id}:${takeId}`;
+
+async function renderLocalTakes() {
+  const ul = $("#local-takes");
+  ul.innerHTML = "";
+  let takes = [];
+  try { takes = (await idbAll()).filter((t) => t.key.startsWith(`${id}:`)); } catch {}
+  takes.sort((a, b) => b.createdAt - a.createdAt);
+  $("#local-takes-count").textContent = takes.length ? `(${takes.length})` : "";
+  $("#local-takes-empty").style.display = takes.length ? "none" : "";
+  for (const t of takes) {
+    const li = document.createElement("li");
+    const url = URL.createObjectURL(t.blob);
+    li.innerHTML = `
+      <span class="title">take ${t.id.slice(0, 8)} <span class="meta">${fmt(t.durationMs)}</span></span>
+      <audio controls preload="none" src="${url}" style="height:30px;width:220px"></audio>
+      <button class="primary" data-up>Upload</button>
+      <button data-dl title="download">${ICONS.dl}</button>
+      <button data-del title="delete">${ICONS.x}</button>`;
+    li.querySelector("[data-up]").onclick = async (e) => {
+      e.target.disabled = true; e.target.textContent = "…";
+      try {
+        const fd = new FormData();
+        fd.append("file", t.blob, "take.webm");
+        await api.req("POST", `/projects/${id}/takes`, fd, true);
+        toast("Uploaded — mix it below");
+        renderLocalTakes(); renderTakes();
+      } catch (err) { toast(err.message, true); e.target.disabled = false; e.target.textContent = "Upload"; }
+    };
+    li.querySelector("[data-dl]").onclick = () => {
+      const a = document.createElement("a");
+      a.href = url; a.download = `take-${t.id.slice(0, 8)}.webm`; a.click();
+    };
+    li.querySelector("[data-del]").onclick = async () => { await idbDel(t.key); renderLocalTakes(); };
+    ul.appendChild(li);
+  }
+}
+
+// ---- server takes & mixes ----
+
+function renderTakes() {
+  const ul = $("#takes");
+  ul.innerHTML = "";
+  $("#takes-empty").style.display = project.takes?.length ? "none" : "";
+  (project.takes || []).forEach((t) => {
+    const li = document.createElement("li");
+    li.innerHTML = `
+      <span class="title">take ${t.id.slice(0, 8)} <span class="meta">${fmt(t.duration_ms)}</span></span>
+      <button data-play title="play">${ICONS.play}</button>
+      <button class="primary" data-mix ${project.instrumental ? "" : "disabled"}>Mix</button>
+      <button data-del title="delete">${ICONS.x}</button>`;
+    li.querySelector("[data-play]").onclick = () => { player.src = fileUrl(t.file); player.play(); };
+    li.querySelector("[data-mix]").onclick = async (e) => {
+      const btn = e.target; btn.disabled = true;
+      try { await api.post(`/projects/${id}/mix`, { take_id: t.id }); toast("Mixed"); load(); }
+      catch (err) { toast(err.message, true); btn.disabled = false; }
+    };
+    li.querySelector("[data-del]").onclick = async () => { await api.del(`/projects/${id}/takes/${t.id}`); load(); };
+    ul.appendChild(li);
+  });
+}
+
+function renderMixes() {
+  const panel = $("#mixes-panel");
+  const ul = $("#mixes");
+  ul.innerHTML = "";
+  const mixes = project.mixes || [];
+  panel.hidden = !mixes.length;
+  mixes.forEach((m, idx) => {
+    const li = document.createElement("li");
+    li.innerHTML = `<span class="title">mix ${m.id.slice(0, 8)}</span><button data-play title="play">${ICONS.play}</button>`;
+    li.querySelector("[data-play]").onclick = () => { player.src = fileUrl(m.file); player.play(); };
+    ul.appendChild(li);
+  });
+}
+
+// ================= audio fx =================
+
+let actx = null, stream = null, dest = null, recorder = null, chunks = [];
+let nodes = {};
+
+function makeIR(ctx, seconds = 1.8, decay = 3.5) {
+  const rate = ctx.sampleRate, len = rate * seconds;
+  const buf = ctx.createBuffer(2, len, rate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+  }
+  return buf;
+}
+
+async function initAudio() {
+  if (actx) return;
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const src = actx.createMediaStreamSource(stream);
+  nodes.gain = actx.createGain();
+  const mk = (type, freq, q = 1) => { const f = actx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q; return f; };
+  nodes.low = mk("lowshelf", 250);
+  nodes.mid = mk("peaking", 1000, 0.8);
+  nodes.high = mk("highshelf", 6000);
+  const conv = actx.createConvolver();
+  conv.buffer = makeIR(actx);
+  nodes.reverb = actx.createGain(); nodes.reverb.gain.value = 0.15;
+  const wet = actx.createGain(); wet.gain.value = 0.3;
+  const analyser = actx.createAnalyser(); analyser.fftSize = 256;
+  nodes.analyser = analyser;
+  dest = actx.createMediaStreamDestination();
+  src.connect(nodes.gain);
+  nodes.gain.connect(nodes.low); nodes.low.connect(nodes.mid); nodes.mid.connect(nodes.high);
+  nodes.high.connect(analyser);
+  analyser.connect(dest);
+  nodes.high.connect(conv); conv.connect(nodes.reverb); nodes.reverb.connect(wet); wet.connect(dest);
+  const mon = actx.createGain(); mon.gain.value = 0;
+  analyser.connect(mon); mon.connect(actx.destination);
+  nodes.monitor = mon;
+  bindFx();
+}
+
+function setFx(key, val) {
+  if (!nodes.gain) return;
+  if (key === "gain") nodes.gain.gain.value = val;
+  else if (key === "low") nodes.low.gain.value = val;
+  else if (key === "mid") nodes.mid.gain.value = val;
+  else if (key === "high") nodes.high.gain.value = val;
+  else if (key === "reverb") nodes.reverb.gain.value = val * 0.6;
+}
+function bindFx() {
+  document.querySelectorAll("[data-fx]").forEach((el) => {
+    el.addEventListener("input", () => setFx(el.dataset.fx, +el.value));
+  });
+  document.querySelectorAll(".monitor-chk").forEach((el) => {
+    el.addEventListener("change", () => { if (nodes.monitor) nodes.monitor.gain.value = el.checked ? 0.8 : 0; });
+  });
+}
+
+function setRecUI(on) {
+  $("#pf-rec").classList.toggle("rec-on", on);
+  $("#pf-state").textContent = on ? "REC" : "";
+  $("#pf-state").classList.toggle("rec", on);
+}
+
+async function startRec() {
+  try {
+    await initAudio();
+    await actx.resume();
+    chunks = [];
+    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
+    recorder = new MediaRecorder(dest.stream, { mimeType: mime, audioBitsPerSecond: 192000 });
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.onstop = async () => {
+      const blob = new Blob(chunks, { type: mime });
+      const takeId = crypto.randomUUID();
+      const dur = player.duration ? player.currentTime : 0;
+      try {
+        await idbPut({ key: takeKey(takeId), id: takeId, blob, createdAt: Date.now(), durationMs: Math.round(dur * 1000) });
+        toast("Take saved on this device");
+        renderLocalTakes();
+      } catch (e) { toast(`Local save failed: ${e.message}`, true); }
+      setRecUI(false);
+    };
+    recorder.start(250);
+    setRecUI(true);
+  } catch (e) { toast(`Mic error: ${e.message}`, true); }
+}
+function stopRec() {
+  if (recorder && recorder.state !== "inactive") recorder.stop();
+}
+
+// ================= performance view =================
+
+const perfView = $("#perf-view");
+
+function openPerf() {
+  if (!project.working_audio) return;
+  perfView.hidden = false;
+  $("#view-setup").style.display = "none";
+  document.querySelector("header").style.display = "none";
+  $("#pf-title").textContent = project.title || project.id.slice(0, 8);
+  $("#pf-artist").textContent = project.artist || "";
+  loadCover();
+  if (project.instrumental) $("#source-select").value = "instrumental";
+  else $("#source-select").value = "working";
+  setPlayerSource($("#source-select").value);
+  $("#source-select")._ddSync?.();
+  applyPerfAccent();
+  buildPfStrip();
+  perfView.dataset.anim = lyricAnim;
+  player.play().catch(() => {});
+  updatePfTime();
+  if (project.record_on_start) startRec();
+}
+function closePerf() {
+  perfView.hidden = true;
+  clearPfStrip();
+  $("#view-setup").style.display = "";
+  document.querySelector("header").style.display = "";
+  player.pause();
+  if (recorder && recorder.state === "recording") stopRec();
+}
+
+$("#start-karaoke").addEventListener("click", openPerf);
+$("#pf-exit").addEventListener("click", closePerf);
+$("#pf-play").addEventListener("click", () => (player.paused ? player.play() : player.pause()));
+$("#pf-back").addEventListener("click", () => { player.currentTime = Math.max(0, player.currentTime - 5); });
+$("#pf-fwd").addEventListener("click", () => { player.currentTime = Math.min(player.duration || 0, player.currentTime + 5); });
+$("#pf-rec").addEventListener("click", () => (recorder && recorder.state === "recording") ? stopRec() : startRec());
+
+function loadCover() {
+  const img = $("#pf-cover");
+  img.hidden = true;
+  const q = [project.artist, project.title].filter(Boolean).join(" ");
+  if (!q) return;
+  fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=1`)
+    .then((r) => r.json())
+    .then((d) => {
+      const url = d.results?.[0]?.artworkUrl100;
+      if (!url) return;
+      img.onload = () => { img.hidden = false; };
+      img.onerror = () => { img.hidden = true; };
+      img.src = url.replace("100x100bb", "600x600bb");
+    })
+    .catch(() => {});
+}
+
+function updatePfTime() {
+  $("#pf-cur").textContent = fmtT(player.currentTime);
+  $("#pf-dur").textContent = fmtT(player.duration);
+  $("#pf-seek-fill").style.width = player.duration ? `${(player.currentTime / player.duration) * 100}%` : "0%";
+  const ip = document.querySelector("#pf-play .ic-play"), pp = document.querySelector("#pf-play .ic-pause");
+  if (ip && pp) { ip.hidden = !player.paused; pp.hidden = player.paused; }
+}
+player.addEventListener("timeupdate", updatePfTime);
+player.addEventListener("play", updatePfTime);
+player.addEventListener("pause", updatePfTime);
+player.addEventListener("loadedmetadata", updatePfTime);
+$("#pf-seek").addEventListener("click", (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  if (player.duration) player.currentTime = f * player.duration;
+});
+
+document.addEventListener("keydown", (e) => {
+  if (perfView.hidden) return;
+  if (e.code === "Escape") closePerf();
+  else if (e.code === "Space") { e.preventDefault(); player.paused ? player.play() : player.pause(); }
+  else if (e.code === "KeyR") { (recorder && recorder.state === "recording") ? stopRec() : startRec(); }
+});
+
+// ---- karaoke lyric sync: continuous scrolling strip ----
+
+let pfRows = [];      // [{el, spans[]}]
+let pfCurIdx = -2;    // line index currently centered
+let pfStripBuilt = false;
+let pfInstantScroll = false;
+
+const pfMeasure = document.createElement("canvas").getContext("2d");
+// Fit each line's font size so it fills the available width (short lines → bigger).
+function pfFitSize(text) {
+  const fam = getComputedStyle(document.body).fontFamily || "sans-serif";
+  pfMeasure.font = `800 40px ${fam}`;
+  const w40 = Math.max(1, pfMeasure.measureText(text).width);
+  const maxW = Math.min(1050, window.innerWidth * 0.84);
+  return Math.max(17, Math.min(46, Math.floor((40 * maxW) / w40)));
+}
+
+function buildPfStrip() {
+  const strip = $("#pf-strip");
+  strip.innerHTML = "";
+  strip.style.transition = "none";
+  strip.style.transform = "";
+  void strip.offsetWidth;
+  strip.style.transition = "";
+  pfInstantScroll = true;
+  const colors = speakerColorMap();
+  pfRows = (lyricLines || []).map((line) => {
+    const row = document.createElement("div");
+    row.className = "pf-row";
+    row.style.fontSize = `${pfFitSize(line.words.map((w) => w.text).join(" "))}px`;
+    const spans = [];
+    for (const w of line.words) {
+      const s = document.createElement("span");
+      s.className = "w";
+      s.textContent = w.text;
+      if (w.speaker && colors[w.speaker]) s.style.setProperty("--wc", colors[w.speaker]);
+      row.appendChild(s);
+      row.appendChild(document.createTextNode(" "));
+      spans.push(s);
+    }
+    strip.appendChild(row);
+    return { el: row, spans };
+  });
+  pfStripBuilt = pfRows.length > 0;
+  pfCurIdx = -2;
+}
+
+function clearPfStrip() {
+  $("#pf-strip").innerHTML = "";
+  pfRows = [];
+  pfStripBuilt = false;
+  pfCurIdx = -2;
+}
+
+// Center `di` (or the first line as "next" when di = -1) in the viewport.
+function pfScrollTo(di) {
+  const strip = $("#pf-strip"), vp = $(".pf-viewport");
+  if (!pfRows.length) return;
+  const i = Math.min(Math.max(di, 0), pfRows.length - 1);
+  const row = pfRows[i].el;
+  const extra = di < 0 ? row.offsetHeight + 14 : 0;
+  const target = vp.clientHeight / 2 - (row.offsetTop + row.offsetHeight / 2) + extra;
+  if (pfInstantScroll) {
+    strip.style.transition = "none";
+    strip.style.transform = `translateY(${target}px)`;
+    void strip.offsetWidth;
+    strip.style.transition = "";
+    pfInstantScroll = false;
+  } else {
+    strip.style.transform = `translateY(${target}px)`;
+  }
+}
+
+// Static word states for rows next to the current one.
+function pfRowState(ri, mode) {
+  const r = pfRows[ri];
+  if (!r) return;
+  const wipe = lyricAnim === "karaoke" || lyricAnim === "braccato";
+  for (let i = 0; i < r.spans.length; i++) {
+    if (wipe) r.spans[i].style.setProperty("--p", mode === "sung" ? "100%" : "0%");
+    const cls = mode === "sung" ? "w sung" : "w";
+    if (r.spans[i].className !== cls) r.spans[i].className = cls;
+  }
+}
+
+function pfStyleRows(di) {
+  for (let i = 0; i < pfRows.length; i++) {
+    const d = i - di;
+    const ad = Math.abs(d);
+    pfRows[i].el.className = ad === 0 ? "pf-row cur" : ad === 1 ? "pf-row side" : "pf-row";
+    if (d === -1) pfRowState(i, "sung");
+    else if (d === 1) pfRowState(i, "idle");
+  }
+}
+
+// Per-frame word animation for the centered line only.
+function updateCurWords(idx, t) {
+  const r = pfRows[idx];
+  if (!r) return;
+  const line = lyricLines[idx];
+  const wipe = lyricAnim === "karaoke" || lyricAnim === "braccato";
+  for (let i = 0; i < line.words.length; i++) {
+    const w = line.words[i];
+    const p = Math.min(1, Math.max(0, (t - w.start) / Math.max(0.01, w.end - w.start)));
+    const cls = p > 0 && p < 1 ? "w active" : p >= 1 ? "w sung" : "w";
+    if (wipe) {
+      const pc = `${Math.round(p * 100)}%`;
+      if (r.spans[i].style.getPropertyValue("--p") !== pc) r.spans[i].style.setProperty("--p", pc);
+    }
+    if (r.spans[i].className !== cls) r.spans[i].className = cls;
+  }
+}
+
+function pfFindLine(t) {
+  let lo = 0, hi = lyricLines.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const nextStart = lyricLines[mid + 1]?.start ?? Infinity;
+    if (t < lyricLines[mid].start) hi = mid - 1;
+    else if (t >= nextStart) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+function syncPerf() {
+  if (!lyricLines || !lyricLines.length || !pfStripBuilt) {
+    perfView.style.opacity = 0.35;
+    return;
+  }
+  const t = player.currentTime;
+  const idx = pfFindLine(t);
+  perfView.style.opacity = idx >= 0 ? 1 : 0.35;
+  const di = idx >= 0 ? idx : -1; // -1 = before first line → it shows as "next"
+  if (di !== pfCurIdx) {
+    pfCurIdx = di;
+    pfStyleRows(di);
+    pfScrollTo(di);
+  }
+  if (idx >= 0) updateCurWords(idx, t);
+}
+player.addEventListener("timeupdate", syncPerf);
+player.addEventListener("seeked", syncPerf);
+(function perfLoop() {
+  if (!player.paused && !perfView.hidden) syncPerf();
+  requestAnimationFrame(perfLoop);
+})();
+
+// ---- custom persona-style selects ----
+
+function enhanceSelect(sel) {
+  const dd = document.createElement("div");
+  dd.className = "ak-dd";
+  sel.parentNode.insertBefore(dd, sel);
+  dd.appendChild(sel);
+  sel.classList.add("dd-native");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ak-dd-btn";
+  btn.innerHTML = `<span class="dd-label"></span><svg class="dd-chev" width="9" height="6" viewBox="0 0 10 6" fill="none"><path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.6"/></svg>`;
+  const list = document.createElement("div");
+  list.className = "ak-dd-list";
+  for (const o of sel.options) {
+    const d = document.createElement("div");
+    d.className = "ak-dd-opt";
+    d.dataset.v = o.value;
+    d.innerHTML = `<span class="dd-check"></span><span class="dd-text"></span>`;
+    d.querySelector(".dd-text").textContent = o.textContent;
+    d.addEventListener("click", () => {
+      if (o.disabled) return;
+      sel.value = o.value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      sync();
+      close();
+    });
+    list.appendChild(d);
+  }
+  dd.appendChild(btn);
+  dd.appendChild(list);
+  list._dd = dd;
+  function sync() {
+    const o = sel.options[sel.selectedIndex];
+    btn.querySelector(".dd-label").textContent = o ? o.textContent : "";
+    btn.disabled = sel.disabled;
+    [...list.children].forEach((x, i) => {
+      x.classList.toggle("sel", sel.options[i] === sel.selectedOptions[0]);
+      x.classList.toggle("dis", !!sel.options[i].disabled);
+    });
+  }
+  function open() {
+    const r = btn.getBoundingClientRect();
+    document.body.appendChild(list); // escape panel clip-path
+    list.style.left = `${r.left}px`;
+    list.style.top = `${r.bottom + 6}px`;
+    list.style.minWidth = `${Math.max(r.width, 220)}px`;
+    list.classList.add("open");
+    dd.classList.add("open");
+    requestAnimationFrame(() => {
+      const lh = list.offsetHeight;
+      if (r.bottom + 6 + lh > window.innerHeight - 8 && r.top - 6 - lh > 8) {
+        list.style.top = "auto";
+        list.style.bottom = `${window.innerHeight - r.top + 6}px`;
+      }
+    });
+  }
+  function close() {
+    dd.classList.remove("open");
+    list.classList.remove("open");
+    list.style.cssText = "";
+    if (list.parentNode === document.body) dd.appendChild(list);
+  }
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    document.querySelectorAll(".ak-dd.open").forEach((x) => { if (x !== dd) x.classList.remove("open"); });
+    document.querySelectorAll(".ak-dd-list.open").forEach((x) => {
+      if (x === list) return;
+      x.classList.remove("open");
+      x.style.cssText = "";
+      if (x._dd) x._dd.appendChild(x);
+    });
+    if (dd.classList.contains("open")) close();
+    else if (!sel.disabled) open();
+  });
+  document.addEventListener("click", (e) => { if (!dd.contains(e.target) && !list.contains(e.target)) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  window.addEventListener("scroll", (e) => { if (!list.contains(e.target)) close(); }, true);
+  window.addEventListener("resize", close);
+  sel.addEventListener("change", sync);
+  sel._ddSync = sync;
+  sync();
+}
+
+for (const s of ["#source-select", "#quality", "#asr-model", "#asr-device"]) enhanceSelect($(s));
+
+// ---- separation quality details ----
+
+const QUALITY_INFO = {
+  fast: "MDX23C_D1581.ckpt — lightest model. ≈2 GB VRAM on GPU; CPU works but is slow. Fine for karaoke.",
+  balanced: "MDX23C-8KFFT-InstVoc_HQ.ckpt — sharper highs, cleaner vocals. ≈3 GB VRAM.",
+  high: "BS-RoFormer ep317 — heavy transformer, best single-model separation. ≈6 GB VRAM.",
+  maximum: "BS-RoFormer + MDX23C HQ averaged together — cleanest result, ≈10 GB VRAM, ~2× slower.",
+};
+function syncQualityInfo() {
+  $("#quality-info").textContent = QUALITY_INFO[$("#quality").value] || "";
+}
+$("#quality").addEventListener("change", syncQualityInfo);
+syncQualityInfo();
+
+// ---- auto theme (matugen-style, from cover art) ----
+
+function rgbToHsl(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  const l = (mx + mn) / 2;
+  if (mx === mn) return { h: 0, s: 0, l };
+  const d = mx - mn;
+  const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  let h;
+  if (mx === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (mx === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return { h: h * 60, s, l };
+}
+function hslToHex(h, s, l) {
+  h = (((h % 360) + 360) % 360) / 360;
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const f = (t) => {
+    t = (t + 1) % 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+  const to = (x) => Math.round(x * 255).toString(16).padStart(2, "0");
+  return `#${to(f(h + 1 / 3))}${to(f(h))}${to(f(h - 1 / 3))}`;
+}
+function hexToHsl(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return rgbToHsl(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+}
+function hashHue(str) {
+  let h = 0;
+  for (const c of String(str)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h % 360;
+}
+
+async function extractCoverColor() {
+  const q = [project.artist, project.title].filter(Boolean).join(" ");
+  if (!q) return null;
+  try {
+    const d = await (await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=1`)).json();
+    const url = d.results?.[0]?.artworkUrl100;
+    if (!url) return null;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url.replace("100x100bb", "600x600bb"); });
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, 64, 64);
+    const px = ctx.getImageData(0, 0, 64, 64).data;
+    let r = 0, g = 0, b = 0, n = 0, vr = 0, vg = 0, vb = 0, vn = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      const R = px[i] / 255, G = px[i + 1] / 255, B = px[i + 2] / 255;
+      r += R; g += G; b += B; n++;
+      const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
+      if (mx > 0.35 && (mx - mn) / mx > 0.35) { vr += R; vg += G; vb += B; vn++; }
+    }
+    const useV = vn > 80;
+    const hsl = rgbToHsl(useV ? vr / vn : r / n, useV ? vg / vn : g / n, useV ? vb / vn : b / n);
+    return hslToHex(hsl.h, Math.min(0.85, Math.max(0.6, hsl.s)), 0.55);
+  } catch { return null; }
+}
+
+let autoThemed = false;
+async function autoTheme() {
+  const btn = $("#theme-auto");
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "…";
+  try {
+    let accent = await extractCoverColor();
+    if (!accent) accent = hslToHex(hashHue(`${project.artist || ""} ${project.title || project.id}`), 0.72, 0.55);
+    const patch = { accent };
+    if (lyricSpeakers.length) {
+      const speakers = {};
+      const base = hexToHsl(accent).h;
+      lyricSpeakers.forEach((sp, i) => { speakers[sp] = hslToHex(base + i * 137.5, 0.8, 0.58); });
+      patch.speakers = speakers;
+    }
+    await saveKaraokeTheme(patch);
+    renderPerfSetup();
+    renderSpeakerColors();
+    applyPerfAccent();
+    autoThemed = true;
+    toast("Theme generated");
+  } catch (e) { toast(e.message, true); }
+  btn.disabled = false;
+  btn.textContent = old;
+}
+$("#theme-auto").addEventListener("click", autoTheme);
+function maybeAutoTheme() {
+  if (!autoThemed && !(project.karaoke_theme?.accent)) autoTheme();
+}
+
+// Fill in missing per-speaker colors derived from the accent hue
+// (golden-angle rotation). Manual colors are never overwritten.
+async function ensureSpeakerTheme() {
+  if (!lyricSpeakers.length) return;
+  const kt = project.karaoke_theme || {};
+  if (!kt.accent) return; // autoTheme covers this case
+  const saved = kt.speakers || {};
+  if (lyricSpeakers.every((sp) => saved[sp])) return;
+  const speakers = { ...saved };
+  const base = hexToHsl(kt.accent).h;
+  lyricSpeakers.forEach((sp, i) => {
+    if (!speakers[sp]) speakers[sp] = hslToHex(base + i * 137.5, 0.8, 0.58);
+  });
+  try {
+    await saveKaraokeTheme({ speakers });
+    renderSpeakerColors();
+  } catch (e) { toast(e.message, true); }
+}
+
+load()
+  .catch((e) => toast(e.message, true))
+  .finally(() => window.__akHideSplash?.());

@@ -1,1 +1,11 @@
 /target
+/data
+/.notes
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+Cargo.lock.bak
+.DS_Store
+.env
