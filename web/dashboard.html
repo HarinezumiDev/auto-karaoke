@@ -71,6 +71,15 @@
       <button class="tab" data-tab="jobs">Jobs</button>
     </div>
 
+    <div id="dash-ingest-prog" class="ingest-prog" hidden style="margin-bottom:14px">
+      <div class="ip-head"><span id="dash-ip-label">working…</span><span id="dash-ip-pct" class="meta"></span></div>
+      <div class="progress"><div id="dash-ip-bar"></div></div>
+    </div>
+    <div id="dash-lib-prog" class="ingest-prog" hidden style="margin-bottom:14px">
+      <div class="ip-head"><span id="dash-lp-label">working…</span><span id="dash-lp-pct" class="meta"></span></div>
+      <div class="progress"><div id="dash-lp-bar"></div></div>
+    </div>
+
     <section class="tabpane" id="tab-library">
       <div class="lib-searchrow" style="margin-bottom:14px">
         <input id="dash-search" type="search" placeholder="Search library…" autocomplete="off" />
@@ -113,10 +122,6 @@
             <button id="dash-yp-cancel" class="ghost">Cancel</button>
           </div>
         </div>
-        <div id="dash-ingest-prog" class="ingest-prog" hidden>
-          <div class="ip-head"><span id="dash-ip-label">working…</span><span id="dash-ip-pct" class="meta"></span></div>
-          <div class="progress"><div id="dash-ip-bar"></div></div>
-        </div>
       </div>
 
       <div class="panel" style="margin-top:18px">
@@ -132,10 +137,6 @@
           </select>
           <button id="dash-lib-sep" class="primary">Separate stems</button>
           <button id="dash-lib-transcribe">Auto-subtitles</button>
-        </div>
-        <div id="dash-lib-prog" class="ingest-prog" hidden style="margin-top:12px">
-          <div class="ip-head"><span id="dash-lp-label">working…</span><span id="dash-lp-pct" class="meta"></span></div>
-          <div class="progress"><div id="dash-lp-bar"></div></div>
         </div>
       </div>
     </section>

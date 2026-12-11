@@ -1,8 +1,8 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
 use axum::Json;
-use futures::stream::Stream;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -48,7 +48,7 @@ pub struct EventsQuery {
 pub async fn events(
     State(state): State<AppState>,
     Query(q): Query<EventsQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> axum::response::Response {
     let rx = state.job_events.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(move |res| {
         let job_id = q.job_id.clone();
@@ -67,7 +67,16 @@ pub async fn events(
             }
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let mut res = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    // Reverse proxies (nginx etc.) buffer SSE by default, which delays every
+    // progress event until the stream ends — tell them not to.
+    let h = res.headers_mut();
+    h.insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    res
 }
 
 /// Update progress/stage of a running job and broadcast an event.

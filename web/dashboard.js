@@ -161,14 +161,24 @@ function watchJob(jobId, bar, label, pct, opts = {}) {
     toast(err || "job failed", true);
     loadLibrary();
   };
+  let finished = false;
+  let poll = null;
+  const finish = (fn) => {
+    if (finished) return;
+    finished = true;
+    clearInterval(poll);
+    fn();
+  };
   bar.hidden = false;
   label.style.color = "";
-  // Sync current state first — the job may have progressed before we subscribed.
-  api.get(`/jobs/${jobId}`).then(({ job }) => {
-    if (job.status === "done") onDone();
-    else if (job.status === "error") onError(job.error);
+  // Poll fallback: SSE can be silently buffered/dropped by reverse proxies.
+  const sync = () => api.get(`/jobs/${jobId}`).then(({ job }) => {
+    if (job.status === "done") finish(onDone);
+    else if (job.status === "error") finish(() => onError(job.error));
     else if (job.progress > 0 || job.stage) show(job.progress, job.stage);
   }).catch(() => {});
+  sync();
+  poll = setInterval(sync, 2500);
   const connect = () => {
     const es = new EventSource(`/api/jobs/events?job_id=${jobId}&session=${encodeURIComponent(SESSION)}`);
     es.addEventListener("job", (ev0) => {
@@ -176,12 +186,12 @@ function watchJob(jobId, bar, label, pct, opts = {}) {
       if (ev.update.type === "progress") {
         show(ev.update.progress, ev.update.stage);
       } else if (ev.update.type === "done") {
-        es.close(); onDone();
+        es.close(); finish(onDone);
       } else if (ev.update.type === "error") {
-        es.close(); onError(ev.update.error);
+        es.close(); finish(() => onError(ev.update.error));
       }
     });
-    es.onerror = () => { es.close(); setTimeout(connect, 3000); };
+    es.onerror = () => { es.close(); if (!finished) setTimeout(connect, 3000); };
   };
   connect();
 }
