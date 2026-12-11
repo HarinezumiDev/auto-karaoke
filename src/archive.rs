@@ -7,10 +7,12 @@ use crate::state::AppState;
 /// Extract a project archive into `dest` with zip-bomb guards.
 /// Returns the directory that holds the archive's top-level content
 /// (strips a single common root folder if present).
+/// `on_progress` is called after each written entry with (done, total).
 pub fn extract_archive(
     state: &AppState,
     zip_path: &Path,
     dest: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> ApiResult<PathBuf> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
@@ -27,6 +29,8 @@ pub fn extract_archive(
     let mut total: u64 = 0;
     let max_extract = limits.max_extract_mb << 20;
     let mut written: Vec<PathBuf> = Vec::new();
+    let total_entries = archive.len() as u64;
+    let mut done_entries = 0u64;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)
@@ -62,6 +66,8 @@ pub fn extract_archive(
         }
         std::fs::write(&out, &buf)?;
         written.push(rel.to_path_buf());
+        done_entries += 1;
+        on_progress(done_entries, total_entries);
     }
 
     // Strip a single common root folder ("myproject/..." -> contents).

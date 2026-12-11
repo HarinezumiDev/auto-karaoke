@@ -137,31 +137,48 @@ function renderLibrary(query) {
 $("#dash-search").addEventListener("input", (e) => renderLibrary(e.target.value));
 $("#dash-refresh").addEventListener("click", loadLibrary);
 
-function watchJob(jobId, bar, label, pct) {
-  bar.hidden = false;
+function setProg(bar, label, pct, frac, stage) {
   const fill = bar.querySelector(".progress > div") || bar.querySelector("div");
-  const setState = (progress, stage) => {
-    fill.style.width = `${Math.round((progress || 0) * 100)}%`;
-    if (stage) label.textContent = stage;
-    if (pct) pct.textContent = `${Math.round((progress || 0) * 100)}%`;
+  if (fill) fill.style.width = `${Math.round((frac || 0) * 100)}%`;
+  if (stage) label.textContent = stage;
+  if (pct) pct.textContent = `${Math.round((frac || 0) * 100)}%`;
+}
+
+// opts.name prefixes the stage with the file/project name; opts.offset reserves
+// the leading fraction of the bar for the upload phase (job progress maps into
+// the rest).
+function watchJob(jobId, bar, label, pct, opts = {}) {
+  const { name = "", offset = 0 } = opts;
+  const show = (progress, stage) => {
+    const frac = offset + (progress || 0) * (1 - offset);
+    const text = [name, stage].filter(Boolean).join(" · ");
+    setProg(bar, label, pct, frac, text || "working…");
   };
+  const onDone = () => { show(1, "done"); toast("job done"); loadLibrary(); };
+  const onError = (err) => {
+    label.textContent = err || "error";
+    label.style.color = "var(--warn)";
+    toast(err || "job failed", true);
+    loadLibrary();
+  };
+  bar.hidden = false;
+  label.style.color = "";
   // Sync current state first — the job may have progressed before we subscribed.
   api.get(`/jobs/${jobId}`).then(({ job }) => {
-    if (job.status === "done") { setState(1, "done"); toast("job done"); return; }
-    if (job.status === "error") { label.textContent = job.error || "error"; label.style.color = "var(--warn)"; toast(job.error, true); return; }
-    if (job.progress > 0 || job.stage) setState(job.progress, job.stage);
+    if (job.status === "done") onDone();
+    else if (job.status === "error") onError(job.error);
+    else if (job.progress > 0 || job.stage) show(job.progress, job.stage);
   }).catch(() => {});
   const connect = () => {
     const es = new EventSource(`/api/jobs/events?job_id=${jobId}&session=${encodeURIComponent(SESSION)}`);
     es.addEventListener("job", (ev0) => {
       const ev = JSON.parse(ev0.data);
       if (ev.update.type === "progress") {
-        setState(ev.update.progress, ev.update.stage);
+        show(ev.update.progress, ev.update.stage);
       } else if (ev.update.type === "done") {
-        setState(1, "done"); es.close(); toast("job done");
+        es.close(); onDone();
       } else if (ev.update.type === "error") {
-        label.textContent = ev.update.error; label.style.color = "var(--warn)";
-        es.close(); toast(ev.update.error, true);
+        es.close(); onError(ev.update.error);
       }
     });
     es.onerror = () => { es.close(); setTimeout(connect, 3000); };
@@ -169,17 +186,43 @@ function watchJob(jobId, bar, label, pct) {
   connect();
 }
 
+// Upload via XHR — fetch can't report upload progress.
+function uploadWithProgress(file) {
+  const bar = $("#dash-ingest-prog"), label = $("#dash-ip-label"), pct = $("#dash-ip-pct");
+  return new Promise((resolve, reject) => {
+    bar.hidden = false;
+    label.style.color = "";
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/projects/upload?${destParam()}`);
+    xhr.setRequestHeader("x-ak-session", SESSION);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        setProg(bar, label, pct, (e.loaded / e.total) * 0.85, `uploading ${file.name}`);
+      } else {
+        setProg(bar, label, pct, 0.4, `uploading ${file.name}`);
+      }
+    };
+    xhr.onload = () => {
+      try {
+        const d = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300) resolve(d);
+        else reject(new Error(d.error || xhr.statusText));
+      } catch { reject(new Error(xhr.statusText)); }
+    };
+    xhr.onerror = () => reject(new Error("network error"));
+    const fd = new FormData();
+    fd.append("file", file);
+    xhr.send(fd);
+  });
+}
+
 $("#dash-file").addEventListener("change", async (e) => {
   const f = e.target.files[0];
   e.target.value = "";
   if (!f) return;
-  const fd = new FormData();
-  fd.append("file", f);
   try {
-    const d = await api.postForm(`/projects/upload?${destParam()}`, fd);
-    watchJob(d.job_id, $("#dash-ingest-prog"), $("#dash-ip-label"), $("#dash-ip-pct"));
-    $("#dash-ip-bar").style.width = "0%";
-    toast(`ingesting ${f.name}`);
+    const d = await uploadWithProgress(f);
+    watchJob(d.job_id, $("#dash-ingest-prog"), $("#dash-ip-label"), $("#dash-ip-pct"), { name: f.name, offset: 0.85 });
     loadLibrary();
   } catch (err) { toast(err.message, true); }
 });
@@ -228,10 +271,8 @@ $("#dash-yp-confirm").addEventListener("click", async () => {
   $("#dash-yt-preview").hidden = true;
   try {
     const d = await api.post(`/projects/from-url?${destParam()}`, { url, meta });
-    watchJob(d.job_id, $("#dash-ingest-prog"), $("#dash-ip-label"), $("#dash-ip-pct"));
-    $("#dash-ip-bar").style.width = "0%";
+    watchJob(d.job_id, $("#dash-ingest-prog"), $("#dash-ip-label"), $("#dash-ip-pct"), { name: d.project?.title || "youtube" });
     $("#dash-yt-url").value = "";
-    toast("fetching…");
     loadLibrary();
   } catch (err) { toast(err.message, true); }
 });

@@ -107,6 +107,7 @@ async fn ingest_inner(
     let Some(original) = original else {
         // Ready-made project: meta came from the archive's project.json.
         meta.id = project_id.to_string();
+        jobs::update_job(state, job_id, 0.9, "saving project").await;
         ensure_theme(&dir, &mut meta).await;
         storage::save_meta(&dir, &meta)?;
         jobs::update_job(state, job_id, 1.0, "done").await;
@@ -192,12 +193,40 @@ async fn ingest_archive(
     rel: &str,
     meta: &mut ProjectMeta,
 ) -> ApiResult<Option<PathBuf>> {
-    jobs::update_job(state, job_id, 0.1, "extracting archive").await;
+    jobs::update_job(state, job_id, 0.08, "extracting archive").await;
     let zip_path = dir.join(rel);
     if !zip_path.is_file() {
         return Err(ApiError::BadRequest("archive file missing".into()));
     }
-    crate::archive::extract_archive(state, &zip_path, dir)?;
+    // Extraction is blocking IO — keep it off the async executor and stream
+    // real per-entry progress into the job.
+    let st = state.clone();
+    let zp = zip_path.clone();
+    let d2 = dir.to_path_buf();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let extract = tokio::task::spawn_blocking(move || {
+        crate::archive::extract_archive(&st, &zp, &d2, &mut |d, t| {
+            let _ = tx.send((d, t));
+        })
+    });
+    let mut last_report = std::time::Instant::now() - std::time::Duration::from_millis(120);
+    while let Some((done, total)) = rx.recv().await {
+        if total > 0 && last_report.elapsed() >= std::time::Duration::from_millis(120) {
+            last_report = std::time::Instant::now();
+            let pct = (done as f32 / total as f32 * 100.0).round() as u32;
+            jobs::update_job(
+                state,
+                job_id,
+                0.1 + 0.5 * done as f32 / total as f32,
+                &format!("extracting archive — {pct}%"),
+            )
+            .await;
+        }
+    }
+    extract
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("extract task failed: {e}")))??;
+    jobs::update_job(state, job_id, 0.62, "checking project files").await;
 
     // Ready-made project: project.json at the archive root with usable audio.
     let pj = dir.join("project.json");
