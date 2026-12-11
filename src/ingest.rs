@@ -36,6 +36,13 @@ pub async fn run_ingest_job(state: AppState, job_id: String, project_id: String,
             .await;
         }
         Err(e) => {
+            // The project dir exists solely for this ingest — a failed run
+            // would leave a broken project (or a foreign project.json from an
+            // archive) that lists but 404s on every request. Remove it.
+            if let Some(dir) = state.resolve_project_dir(&project_id) {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+            state.projects_cache_remove(&project_id).await;
             jobs::finish_job(
                 &state,
                 &job_id,

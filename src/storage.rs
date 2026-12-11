@@ -71,7 +71,14 @@ pub fn load_meta(project_dir: &Path) -> ApiResult<ProjectMeta> {
     let path = meta_path(project_dir);
     let data = std::fs::read_to_string(&path)
         .map_err(|_| ApiError::NotFound)?;
-    Ok(serde_json::from_str(&data)?)
+    let mut meta: ProjectMeta = serde_json::from_str(&data)?;
+    // The directory name is the canonical project id. An archive-provided
+    // project.json can carry a foreign id (e.g. left behind by a failed
+    // ingest); normalize so lookups by dir name always resolve.
+    if let Some(name) = project_dir.file_name() {
+        meta.id = name.to_string_lossy().into_owned();
+    }
+    Ok(meta)
 }
 
 pub fn save_meta(project_dir: &Path, meta: &ProjectMeta) -> ApiResult<()> {

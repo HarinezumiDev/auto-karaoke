@@ -172,7 +172,10 @@ function watchIngestJob(jobId, projectId) {
       refreshProjects();
       if (projectId) location.href = `/project?id=${projectId}`;
     } else {
-      hideIngest();
+      // Keep the failure visible — a transient toast is too easy to miss.
+      ip.label.textContent = `ingest failed: ${payload}`;
+      ip.bar.style.width = "0%";
+      ip.pct.textContent = "!";
       toast(`Ingest failed: ${payload}`, true);
       refreshProjects();
     }

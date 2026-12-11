@@ -87,7 +87,12 @@ fn strip_common_root(dest: &Path, written: &[PathBuf]) -> ApiResult<PathBuf> {
     }
 
     // Move everything from dest/root/* up to dest/, then remove the empty root.
+    // `root` may be a plain file (zip with a single top-level entry) — only
+    // strip when it is actually a directory.
     let src = dest.join(&root);
+    if !src.is_dir() {
+        return Ok(dest.to_path_buf());
+    }
     for entry in std::fs::read_dir(&src)? {
         let entry = entry?;
         let target = dest.join(entry.file_name());
