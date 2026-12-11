@@ -18,7 +18,7 @@ git clone https://github.com/HarinezumiDev/auto-karaoke && cd auto-karaoke
 ```
 2. Build it from source (rust required)
 ```bash
-cargo build —release
+cargo build --release
 ```
 3. **VERY IMPORTANT FOR PUBLIC ACCESS:** Configure it:
   - Edit `config.toml`
@@ -30,7 +30,7 @@ cargo build —release
    
   - directly:
   ```bash
-  cargo run —release
+  cargo run --release
   ```
   - or as a service on the server (systemd, runit, etc.)
 
