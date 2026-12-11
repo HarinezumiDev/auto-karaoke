@@ -47,10 +47,9 @@ pub async fn transcribe(
     Path(id): Path<String>,
     Json(body): Json<TranscribeBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     if !ALLOWED_MODELS.contains(&body.model.as_str()) {
         return Err(ApiError::BadRequest(format!("unknown model {}", body.model)));
     }
@@ -87,6 +86,9 @@ async fn run_transcribe(
     body: TranscribeBody,
     input_rel: String,
 ) {
+    // Serialize heavy jobs per [jobs] max_concurrent; keep the job "queued" meanwhile.
+    jobs::update_job(&state, &job_id, 0.0, "queued").await;
+    let _permit = state.job_permits.acquire().await.expect("semaphore closed");
     let result = transcribe_inner(&state, &job_id, &project_id, &body, &input_rel).await;
     match result {
         Ok(()) => {
@@ -105,9 +107,11 @@ async fn transcribe_inner(
     body: &TranscribeBody,
     input_rel: &str,
 ) -> ApiResult<()> {
-    let dir = state.project_dir(project_id);
+    let dir = state
+        .resolve_project_dir(project_id)
+        .ok_or(ApiError::NotFound)?;
     jobs::update_job(state, job_id, 0.02, "setting up python env").await;
-    let py = python_env::ensure_transcribe(state, body.diarize).await?;
+    let py = python_env::ensure_transcribe(state, body.diarize, Some(job_id)).await?;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
@@ -182,10 +186,9 @@ pub async fn as_lyrics(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let raw = tokio::fs::read_to_string(dir.join("subtitles.json"))
         .await
         .map_err(|_| ApiError::NotFound)?;
@@ -220,10 +223,9 @@ pub async fn export(
     Path(id): Path<String>,
     Query(q): Query<ExportQuery>,
 ) -> ApiResult<Response> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let meta = storage::load_meta(&dir)?;
     let rel = meta.subtitles_file.clone().ok_or(ApiError::NotFound)?;
     let raw = tokio::fs::read_to_string(dir.join(&rel)).await?;

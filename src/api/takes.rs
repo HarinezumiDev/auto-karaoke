@@ -18,10 +18,9 @@ pub async fn upload_take(
     Path(id): Path<String>,
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
 
     let mut bytes: Option<bytes::Bytes> = None;
     let mut ext = "webm".to_string();
@@ -92,10 +91,9 @@ pub async fn mix(
     Path(id): Path<String>,
     Json(body): Json<MixBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let mut meta = storage::load_meta(&dir)?;
 
     let take = meta
@@ -162,10 +160,9 @@ pub async fn delete_take(
     State(state): State<AppState>,
     Path((id, take_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let mut meta = storage::load_meta(&dir)?;
     let Some(pos) = meta.takes.iter().position(|t| t.id == take_id) else {
         return Err(ApiError::NotFound);

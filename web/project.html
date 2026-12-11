@@ -130,7 +130,7 @@
           <button id="theme-auto" class="ghost" type="button" style="margin-left:8px">Auto theme</button>
         </div>
       </div>
-      <div class="row" style="margin-top:12px;align-items:flex-start">
+      <div class="row" id="fx-row" style="margin-top:12px;align-items:flex-start">
         <label class="lbl" style="margin-top:10px">Lyrics FX</label>
         <div class="anim-btns">
           <button class="anim-btn" data-anim="apple"><span class="ab-w">ooh</span><span class="ab-n">Apple</span></button>
@@ -141,23 +141,23 @@
         </div>
       </div>
       <div id="speaker-colors" class="row" style="margin-top:12px" hidden></div>
-      <div class="row" style="margin-top:14px">
+      <div class="row" id="record-row" style="margin-top:14px">
         <label class="chk"><input type="checkbox" id="record-on-start"> record take when karaoke starts</label>
         <span class="meta" style="margin-left:auto">takes stay on this device until you upload</span>
       </div>
-      <div style="margin-top:16px;display:flex;gap:12px;align-items:center">
+      <div id="start-row" style="margin-top:16px;display:flex;gap:12px;align-items:center">
         <button id="start-karaoke" class="primary" style="font-size:16px;padding:14px 34px" disabled>Start karaoke</button>
         <span id="start-hint" class="meta">needs audio + (lyrics recommended)</span>
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" id="local-takes-panel">
       <h2>Local takes <span class="meta" id="local-takes-count"></span></h2>
       <ul id="local-takes" class="list"></ul>
       <div id="local-takes-empty" class="meta">No local takes — record inside karaoke mode</div>
     </section>
 
-    <section class="panel">
+    <section class="panel" id="server-takes-panel">
       <h2>Server takes</h2>
       <ul id="takes" class="list"></ul>
       <div id="takes-empty" class="meta">No uploaded takes</div>

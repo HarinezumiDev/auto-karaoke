@@ -14,14 +14,52 @@ Output JSON: {"segments": [{"start": s, "end": e, "text": "...", "speaker": "SPE
 import argparse
 import json
 import os
+import re
 import sys
+import threading
+import time
 from pathlib import Path
 
 
-def emit(progress, stage, **extra):
+# Current progress window: emit() sets [p0, p1) so stderr tqdm percentages
+# (HF model downloads) map onto the real overall job progress.
+_CUR = {"p0": 0.0, "p1": 0.98, "stage": "working", "hold": 0.0}
+
+
+def _raw(progress, stage, **extra):
     payload = {"progress": progress, "stage": stage}
     payload.update(extra)
     print("AK_PROGRESS " + json.dumps(payload), flush=True)
+
+
+def emit(progress, stage, **extra):
+    _raw(progress, stage, **extra)
+    _CUR["p0"] = progress
+    _CUR["p1"] = min(progress + 0.3, 0.98)
+    _CUR["stage"] = stage
+    _CUR["hold"] = progress
+
+
+class _StderrTee:
+    """Forward stderr while translating tqdm 'NN%' redraws into AK_PROGRESS."""
+
+    def __init__(self):
+        self._real = sys.stderr
+        self._tail = ""
+
+    def write(self, s):
+        self._real.write(s)
+        self._real.flush()
+        self._tail = (self._tail + s)[-2048:]
+        m = re.findall(r"(\d{1,3})%\s*\|", self._tail)
+        if m:
+            pct = min(100, int(m[-1])) / 100.0
+            prog = _CUR["p0"] + (_CUR["p1"] - _CUR["p0"]) * pct
+            _raw(prog, f"{_CUR['stage']} — {int(pct * 100)}%")
+        return len(s)
+
+    def flush(self):
+        self._real.flush()
 
 
 def emit_result(**kw):
@@ -38,6 +76,16 @@ def main() -> int:
     ap.add_argument("--diarize", action="store_true")
     ap.add_argument("--language", default=None)
     args = ap.parse_args()
+
+    sys.stderr = _StderrTee()
+
+    def heartbeat():
+        t0 = time.time()
+        while True:
+            time.sleep(20)
+            _raw(_CUR["hold"], f"{_CUR['stage']} — {int(time.time() - t0)}s elapsed")
+
+    threading.Thread(target=heartbeat, daemon=True).start()
 
     try:
         from faster_whisper import WhisperModel

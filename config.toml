@@ -1,0 +1,37 @@
+# auto-karaoke configuration. Missing file = all defaults.
+# Env overrides: AK_HOST, AK_PORT, AK_DATA_DIR, AK_WEB_DIR, AK_TOKEN, AK_CONFIG (path to this file).
+
+[server]
+host = "127.0.0.1"   # use "0.0.0.0" to expose on LAN — set auth.token first
+port = 8080
+
+[data]
+dir = "data"        # projects, jobs, models, venv, caches
+web_dir = "web"     # static frontend
+
+[features]
+allow_uploads = true        # file/zip uploads + takes; false = read-only library mode
+allow_separation = true     # neural stem separation jobs (heavy)
+allow_transcription = true  # ASR subtitles jobs (heavy)
+allow_auto_lyrics = true    # outbound requests to lyrics providers
+allow_youtube = true        # yt-dlp fetch + URL resolve
+
+[uploads]
+max_upload_mb = 2048        # single audio file / take
+max_archive_mb = 4096       # ready-made project zip
+max_archive_files = 500     # zip entry count cap (zip-bomb guard)
+max_extract_mb = 8192       # total uncompressed size cap
+
+[jobs]
+max_concurrent = 1          # heavy jobs (separation + transcription) run one at a time
+
+[auth]
+# When set, every /api request needs "Authorization: Bearer <token>"
+# or "x-ak-token" header (SSE uses ?token=). Keep empty for localhost use.
+token = ""
+# Admin session lifetime after login at /auth (seconds). Default 12h.
+session_ttl_secs = 43200
+
+[library]
+# Extra dir with ready-made projects, merged into the project list (read-only for users).
+path = "data/library"

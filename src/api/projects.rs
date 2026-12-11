@@ -1,12 +1,13 @@
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::gate::AdminSession;
 use crate::ingest;
 use crate::state::AppState;
 use crate::storage::{self, ProjectMeta};
@@ -19,33 +20,75 @@ fn project_dir(state: &AppState, id: &str) -> ApiResult<std::path::PathBuf> {
     if !valid_id(id) {
         return Err(ApiError::BadRequest("invalid project id".into()));
     }
-    let dir = state.project_dir(id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
-    Ok(dir)
+    state
+        .resolve_project_dir(id)
+        .ok_or(ApiError::NotFound)
 }
 
-/// List all projects (id + summary).
-pub async fn list(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+const COVER_NAMES: &[&str] = &[
+    "cover.png", "cover.jpg", "cover.jpeg", "cover.webp", "cover.gif",
+    "cover.avif", "cover.bmp", "cover.ico",
+];
+
+/// Cover image bundled with the project (cover.png/jpg/...), if any.
+fn cover_url(id: &str, dir: &std::path::Path) -> Option<String> {
+    COVER_NAMES
+        .iter()
+        .find(|n| dir.join(n).is_file())
+        .map(|n| format!("/api/projects/{id}/files/{n}"))
+}
+
+fn project_json(state: &AppState, id: &str, dir: &std::path::Path, meta: &ProjectMeta) -> serde_json::Value {
+    json!({
+        "id": meta.id,
+        "title": meta.title,
+        "artist": meta.artist,
+        "duration_ms": meta.duration_ms,
+        "created_at": meta.created_at,
+        "has_stems": meta.instrumental.is_some(),
+        "has_lyrics": meta.lyrics_file.is_some(),
+        "library": state.is_library_dir(dir),
+        "cover_url": cover_url(id, dir),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// "1" → only library projects; default → only user projects; "all" handled via all=1.
+    pub library: Option<String>,
+    pub all: Option<String>,
+}
+
+/// List projects. Default: user projects only. ?library=1: read-only library.
+/// ?all=1: everything merged.
+pub async fn list(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<ListQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let want_library = q.library.as_deref() == Some("1");
+    let want_all = q.all.as_deref() == Some("1");
     let mut projects = Vec::new();
-    let root = state.config.projects_dir();
-    let mut entries = tokio::fs::read_dir(&root).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let id = entry.file_name().to_string_lossy().to_string();
-        if !valid_id(&id) {
+    let mut roots = vec![state.config.projects_dir()];
+    if let Some(lib) = &state.config.library_dir {
+        roots.push(lib.clone());
+    }
+    for (ri, root) in roots.into_iter().enumerate() {
+        let is_lib_root = ri == 1;
+        if want_library != is_lib_root && !want_all {
             continue;
         }
-        if let Ok(meta) = storage::load_meta(&entry.path()) {
-            projects.push(json!({
-                "id": meta.id,
-                "title": meta.title,
-                "artist": meta.artist,
-                "duration_ms": meta.duration_ms,
-                "created_at": meta.created_at,
-                "has_stems": meta.instrumental.is_some(),
-                "has_lyrics": meta.lyrics_file.is_some(),
-            }));
+        let mut entries = match tokio::fs::read_dir(&root).await {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let id = entry.file_name().to_string_lossy().to_string();
+            if !valid_id(&id) {
+                continue;
+            }
+            if let Ok(meta) = storage::load_meta(&entry.path()) {
+                projects.push(project_json(&state, &id, &entry.path(), &meta));
+            }
         }
     }
     projects.sort_by_key(|p| p["created_at"].as_i64().unwrap_or(0));
@@ -59,7 +102,10 @@ pub async fn get_one(
 ) -> ApiResult<Json<serde_json::Value>> {
     let dir = project_dir(&state, &id)?;
     let meta = storage::load_meta(&dir)?;
-    Ok(Json(json!({ "project": meta })))
+    let mut v = serde_json::to_value(&meta)?;
+    v["library"] = json!(state.is_library_dir(&dir));
+    v["cover_url"] = json!(cover_url(&id, &dir));
+    Ok(Json(json!({ "project": v })))
 }
 
 /// Create an empty project (placeholder until M2 ingestion lands).
@@ -86,9 +132,37 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn new_project_dir(state: &AppState) -> ApiResult<(String, std::path::PathBuf)> {
+#[derive(Debug, Deserialize)]
+pub struct DestQuery {
+    /// "library" → create the project inside [library] path (admin only).
+    pub dest: Option<String>,
+}
+
+fn wants_library(
+    q: &DestQuery,
+    admin: Option<&AdminSession>,
+) -> ApiResult<bool> {
+    if q.dest.as_deref() != Some("library") {
+        return Ok(false);
+    }
+    if admin.is_none() {
+        return Err(ApiError::Forbidden("library destination requires admin".into()));
+    }
+    Ok(true)
+}
+
+async fn new_project_dir(state: &AppState, to_library: bool) -> ApiResult<(String, std::path::PathBuf)> {
     let id = Uuid::new_v4().to_string();
-    let dir = state.project_dir(&id);
+    let root = if to_library {
+        state
+            .config
+            .library_dir
+            .clone()
+            .ok_or_else(|| ApiError::BadRequest("library path is not configured".into()))?
+    } else {
+        state.config.projects_dir()
+    };
+    let dir = root.join(&id);
     tokio::fs::create_dir_all(&dir).await?;
     Ok((id, dir))
 }
@@ -96,11 +170,13 @@ async fn new_project_dir(state: &AppState) -> ApiResult<(String, std::path::Path
 /// POST /api/projects/upload — multipart file field "file".
 pub async fn upload(
     State(state): State<AppState>,
+    Query(dq): Query<DestQuery>,
+    admin: Option<Extension<AdminSession>>,
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (id, dir) = new_project_dir(&state).await?;
+    let (id, dir) = new_project_dir(&state, wants_library(&dq, admin.as_deref())?).await?;
 
-    let mut saved_name: Option<String> = None;
+    let mut saved_name: Option<(String, bool)> = None;
     while let Some(field) = multipart.next_field().await.map_err(|e| {
         ApiError::BadRequest(format!("multipart error: {e}"))
     })? {
@@ -112,13 +188,19 @@ pub async fn upload(
             .map(|s| s.to_string())
             .unwrap_or_else(|| "upload.bin".into());
         // Keep only a safe extension.
-        let ext = std::path::Path::new(&filename)
+        let raw_ext = std::path::Path::new(&filename)
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>())
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| "bin".into());
-        let safe_name = format!("original.{ext}");
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_archive = raw_ext == "zip";
+        let ext = raw_ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect::<String>();
+        let ext = if ext.is_empty() { "bin".into() } else { ext };
+        let safe_name = if is_archive { "archive.zip".into() } else { format!("original.{ext}") };
         let dest = dir.join(&safe_name);
         let bytes = field.bytes().await.map_err(|e| {
             ApiError::BadRequest(format!("read upload failed: {e}"))
@@ -126,35 +208,55 @@ pub async fn upload(
         if bytes.is_empty() {
             return Err(ApiError::BadRequest("empty file".into()));
         }
-        const MAX_UPLOAD: usize = 4 * 1024 * 1024 * 1024; // 4 GiB
-        if bytes.len() > MAX_UPLOAD {
-            return Err(ApiError::BadRequest("file too large (max 4 GiB)".into()));
+        let max_bytes = (if is_archive {
+            state.config.uploads.max_archive_mb
+        } else {
+            state.config.uploads.max_upload_mb
+        }) << 20;
+        if bytes.len() as u64 > max_bytes {
+            return Err(ApiError::BadRequest(format!(
+                "file too large (max {} MiB)",
+                max_bytes >> 20
+            )));
         }
         tokio::fs::write(&dest, &bytes).await?;
-        saved_name = Some(safe_name);
+        saved_name = Some((safe_name, is_archive));
         break;
     }
 
-    let Some(name) = saved_name else {
+    let Some((name, is_archive)) = saved_name else {
         return Err(ApiError::BadRequest("no file field".into()));
     };
 
-    let meta = ProjectMeta {
-        id: id.clone(),
-        title: std::path::Path::new(&name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        created_at: crate::jobs::now_unix(),
-        original_file: Some(name),
-        ..Default::default()
+    // For archives, skip the placeholder project.json: a ready-made archive
+    // provides its own at the project root.
+    let meta = if is_archive {
+        ProjectMeta {
+            id: id.clone(),
+            created_at: crate::jobs::now_unix(),
+            original_file: Some(name.clone()),
+            ..Default::default()
+        }
+    } else {
+        ProjectMeta {
+            id: id.clone(),
+            title: std::path::Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            created_at: crate::jobs::now_unix(),
+            original_file: Some(name.clone()),
+            ..Default::default()
+        }
     };
-    storage::save_meta(&dir, &meta)?;
+    if !is_archive {
+        storage::save_meta(&dir, &meta)?;
+    }
 
     let job_id = ingest::enqueue_ingest(
         &state,
         &id,
-        json!({ "source": "file", "path": meta.original_file.clone().unwrap() }),
+        json!({ "source": if is_archive { "archive" } else { "file" }, "path": name }),
     )
     .await;
 
@@ -211,13 +313,15 @@ pub async fn resolve_url(
 /// POST /api/projects/from-url — {url, meta?} → yt-dlp download job.
 pub async fn from_url(
     State(state): State<AppState>,
+    Query(dq): Query<DestQuery>,
+    admin: Option<Extension<AdminSession>>,
     Json(body): Json<FromUrlBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let url = body.url.trim().to_string();
     if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(ApiError::BadRequest("invalid url".into()));
     }
-    let (id, dir) = new_project_dir(&state).await?;
+    let (id, dir) = new_project_dir(&state, wants_library(&dq, admin.as_deref())?).await?;
     let mut meta = ProjectMeta {
         id: id.clone(),
         created_at: crate::jobs::now_unix(),

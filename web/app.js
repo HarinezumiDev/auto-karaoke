@@ -1,8 +1,17 @@
 const $ = (sel) => document.querySelector(sel);
 
+// Auth token: ?token= in URL (first visit) or stored after that.
+const AK_TOKEN = new URLSearchParams(location.search).get("token") || localStorage.getItem("ak_token") || "";
+if (AK_TOKEN) localStorage.setItem("ak_token", AK_TOKEN);
+const AK_SESSION = localStorage.getItem("ak_admin_session") || "";
+const authHeaders = () => ({
+  ...(AK_TOKEN ? { "x-ak-token": AK_TOKEN } : {}),
+  ...(AK_SESSION ? { "x-ak-session": AK_SESSION } : {}),
+});
+
 const api = {
   async get(path) {
-    const r = await fetch(`/api${path}`);
+    const r = await fetch(`/api${path}`, { headers: authHeaders() });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
     return r.json();
   },
@@ -10,7 +19,7 @@ const api = {
     const r = await fetch(`/api${path}`, {
       method: "POST",
       body: isForm ? body : JSON.stringify(body),
-      headers: isForm ? {} : { "Content-Type": "application/json" },
+      headers: { ...authHeaders(), ...(isForm ? {} : { "Content-Type": "application/json" }) },
     });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
     return r.json();
@@ -37,19 +46,6 @@ function fmtDuration(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-async function refreshHealth() {
-  try {
-    const h = await api.get("/health");
-    const tools = Object.entries(h.tools).map(([k, v]) => `${k}${v ? " ✓" : " ✗"}`).join("  ");
-    const el = $("#health");
-    el.textContent = tools;
-    el.className = "health ok";
-  } catch {
-    $("#health").textContent = "backend unreachable";
-    $("#health").className = "health bad";
-  }
-}
-
 async function refreshProjects() {
   const { projects } = await api.get("/projects");
   const ul = $("#projects");
@@ -61,18 +57,19 @@ async function refreshProjects() {
   for (const p of projects) {
     const li = document.createElement("li");
     li.innerHTML = `
-      <a class="status-dot" href="/project.html?id=${p.id}" title="open"></a>
-      <a class="title link" href="/project.html?id=${p.id}">${escapeHtml(p.title || p.id)}</a>
+      <a class="status-dot" href="/project?id=${p.id}" title="open"></a>
+      <a class="title link" href="/project?id=${p.id}">${escapeHtml(p.title || p.id)}</a>
       <span class="meta">${escapeHtml(p.artist)} ${fmtDuration(p.duration_ms)}</span>
       ${p.has_stems ? `<span class="badge on">stems</span>` : ""}
       ${p.has_lyrics ? `<span class="badge on">lyrics</span>` : ""}
-      <button class="ghost" data-del="${p.id}" title="delete"><svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`;
+      ${p.library ? `<span class="badge">library</span>` : ""}
+      ${p.library ? "" : `<button class="ghost" data-del="${p.id}" title="delete"><svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`}`;
     ul.appendChild(li);
   }
   ul.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", async () => {
       if (!confirm("Delete project?")) return;
-      await fetch(`/api/projects/${b.dataset.del}`, { method: "DELETE" });
+      await fetch(`/api/projects/${b.dataset.del}`, { method: "DELETE", headers: authHeaders() });
       refreshProjects();
     })
   );
@@ -153,7 +150,7 @@ function watchIngestJob(jobId, projectId) {
     if (type === "done") {
       hideIngest();
       refreshProjects();
-      if (projectId) location.href = `/project.html?id=${projectId}`;
+      if (projectId) location.href = `/project?id=${projectId}`;
     } else {
       hideIngest();
       toast(`Ingest failed: ${payload}`, true);
@@ -166,7 +163,7 @@ function watchIngestJob(jobId, projectId) {
     else if (job.status === "error") finish("error", job.error);
     else if (job.progress > 0) setIngest(job.progress, job.stage);
   }).catch(() => {});
-  const es = new EventSource(`/api/jobs/events?job_id=${jobId}`);
+  const es = new EventSource(`/api/jobs/events?job_id=${jobId}${AK_TOKEN ? `&token=${encodeURIComponent(AK_TOKEN)}` : ""}${AK_SESSION ? `&session=${encodeURIComponent(AK_SESSION)}` : ""}`);
   es.addEventListener("job", (ev0) => {
     const ev = JSON.parse(ev0.data);
     if (ev.update.type === "progress") {
@@ -239,7 +236,7 @@ $("#yp-confirm").addEventListener("click", async () => {
 // --- jobs SSE ---
 
 function connectJobs() {
-  const es = new EventSource("/api/jobs/events");
+  const es = new EventSource(`/api/jobs/events${AK_TOKEN ? `?token=${encodeURIComponent(AK_TOKEN)}` : ""}${AK_SESSION ? `${AK_TOKEN ? "&" : "?"}session=${encodeURIComponent(AK_SESSION)}` : ""}`);
   es.addEventListener("job", (e) => {
     const ev = JSON.parse(e.data);
     renderJob(ev);
@@ -275,7 +272,5 @@ function renderJob(ev) {
   }
 }
 
-refreshHealth();
 refreshProjects().finally(() => window.__akHideSplash?.());
 connectJobs();
-setInterval(refreshHealth, 30000);

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>sign in — auto-karaoke</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1>auto-karaoke</h1>
+    <nav class="topnav">
+      <a href="/">projects</a>
+      <a href="/library">library</a>
+    </nav>
+  </header>
+  <main style="max-width:420px">
+    <section class="panel">
+      <h2>Sign in</h2>
+      <form id="login-form" class="row" style="flex-direction:column;align-items:stretch;gap:12px">
+        <input id="token" type="password" placeholder="Admin token" autocomplete="off" required />
+        <button type="submit" class="primary">Sign in</button>
+        <div id="err" class="meta" style="color:var(--warn)" hidden></div>
+      </form>
+    </section>
+  </main>
+  <script>
+    const SESSION_KEY = "ak_admin_session";
+    if (localStorage.getItem(SESSION_KEY)) location.href = "/dashboard";
+    document.getElementById("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = document.getElementById("err");
+      err.hidden = true;
+      try {
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: document.getElementById("token").value }),
+        });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "login failed");
+        const d = await r.json();
+        localStorage.setItem(SESSION_KEY, d.session);
+        location.href = "/dashboard";
+      } catch (ex) {
+        err.textContent = ex.message;
+        err.hidden = false;
+      }
+    });
+  </script>
+</body>
+</html>

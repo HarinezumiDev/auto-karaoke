@@ -2,12 +2,22 @@ const $ = (s) => document.querySelector(s);
 const id = new URLSearchParams(location.search).get("id");
 if (!id) location.href = "/";
 
+// Auth token: ?token= in URL (first visit) or stored after that.
+const AK_TOKEN = new URLSearchParams(location.search).get("token") || localStorage.getItem("ak_token") || "";
+if (AK_TOKEN) localStorage.setItem("ak_token", AK_TOKEN);
+const AK_SESSION = new URLSearchParams(location.search).get("session") || localStorage.getItem("ak_admin_session") || "";
+if (AK_SESSION) localStorage.setItem("ak_admin_session", AK_SESSION);
+const authHeaders = () => ({
+  ...(AK_TOKEN ? { "x-ak-token": AK_TOKEN } : {}),
+  ...(AK_SESSION ? { "x-ak-session": AK_SESSION } : {}),
+});
+
 const api = {
   async req(method, path, body, isForm = false) {
     const r = await fetch(`/api${path}`, {
       method,
       body: isForm ? body : body ? JSON.stringify(body) : undefined,
-      headers: body && !isForm ? { "Content-Type": "application/json" } : {},
+      headers: { ...authHeaders(), ...(body && !isForm ? { "Content-Type": "application/json" } : {}) },
     });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
     return r.status === 204 ? null : r.json();
@@ -43,6 +53,20 @@ async function load() {
   const { project: p } = await api.get(`/projects/${id}`);
   project = p;
   $("#title").textContent = p.title || p.id.slice(0, 8);
+  if (p.library) {
+    $("#back-link").href = "/library";
+    // Takes/mixes/record-on-start are per-user artifacts — meaningless on a
+    // shared library track (record_on_start lives in project meta = global).
+    for (const s of ["#local-takes-panel", "#server-takes-panel", "#mixes-panel", "#record-row"]) {
+      $(s)?.classList.add("ro-hide");
+    }
+    if (AK_SESSION) {
+      // Admin edit mode: processing only — no personal karaoke controls.
+      for (const s of ["#start-row", "#fx-row"]) $(s)?.classList.add("ro-hide");
+    } else {
+      applyReadOnly();
+    }
+  }
   document.title = `${p.title || "project"} — auto-karaoke`;
   $("#meta-artist").value = p.artist || "";
   $("#meta-title").value = p.title || "";
@@ -59,6 +83,7 @@ async function load() {
   renderLocalTakes();
   renderTakes();
   renderMixes();
+  resumeJobWatch();
 }
 
 function renderBadges() {
@@ -69,10 +94,33 @@ function renderBadges() {
   if (project.vocals) items.push(["vocals stem", 1]);
   if (project.lyrics_file) items.push(["lyrics", 1]);
   if (project.subtitles_file) items.push(["subtitles", 1]);
-  b.innerHTML = items.map(([t]) => `<span class="badge on">${t}</span>`).join("");
+  if (project.library) items.push([AK_SESSION ? "library" : "library · read-only", 0]);
+  b.innerHTML = items.map(([t, on]) => `<span class="badge${on ? " on" : ""}">${t}</span>`).join("");
 }
 
-function fileUrl(rel) { return `/api/projects/${id}/files/${rel}`; }
+// Append the auth token for URLs loaded by <audio>/<img> (can't set headers).
+function withToken(url) {
+  const params = [];
+  if (AK_TOKEN) params.push(`token=${encodeURIComponent(AK_TOKEN)}`);
+  if (AK_SESSION) params.push(`session=${encodeURIComponent(AK_SESSION)}`);
+  return params.length ? `${url}${url.includes("?") ? "&" : "?"}${params.join("&")}` : url;
+}
+
+function fileUrl(rel) { return withToken(`/api/projects/${id}/files/${rel}`); }
+
+// Library projects are read-only: hide every control that writes to the server.
+function applyReadOnly() {
+  document.body.classList.add("ro");
+  for (const sel of [
+    "#meta-save", "#sep-btn", "#asr-btn", "#subs-as-lyrics", "#lyr-use",
+    "#perf-accent", "#theme-auto", "#record-on-start",
+  ]) {
+    const el = $(sel);
+    if (el) el.closest("label")?.classList.add("ro-hide") || el.classList.add("ro-hide");
+  }
+  document.querySelectorAll("#perf-setup .anim-btn, #perf-setup [data-acc], #speaker-colors").forEach((el) => el.classList.add("ro-hide"));
+  $("#meta-artist").disabled = $("#meta-title").disabled = true;
+}
 
 function setPlayerSource(v) {
   const rel = v === "working" ? project.working_audio : project[v];
@@ -102,24 +150,101 @@ $("#meta-save").addEventListener("click", async () => {
 
 // ---- pipeline jobs ----
 
+const watchedJobs = new Set();
+
 function watchJob(jobId, bar, onDone) {
+  if (watchedJobs.has(jobId)) return;
+  watchedJobs.add(jobId);
   bar.hidden = false;
   const fill = bar.querySelector("div");
-  const es = new EventSource(`/api/jobs/events?job_id=${jobId}`);
+  // Visible stage + percent right next to the bar (header #job-status is easy to miss).
+  let label = bar.parentElement.querySelector(".job-label");
+  if (!label) {
+    label = document.createElement("span");
+    label.className = "meta job-label";
+    bar.after(label);
+  }
+  let finished = false;
+  const show = (progress, stage) => {
+    if (typeof progress === "number") fill.style.width = `${Math.round(progress * 100)}%`;
+    const pct = typeof progress === "number" ? ` — ${Math.round(progress * 100)}%` : "";
+    label.textContent = stage ? `${stage}${pct}` : "";
+    if (stage) $("#job-status").textContent = stage;
+  };
+  const finish = (ok, err) => {
+    if (finished) return;
+    finished = true;
+    clearInterval(poll);
+    es.close();
+    bar.hidden = true;
+    // Keep a persistent result label — a 4s toast is not a status.
+    label.classList.remove("job-err");
+    if (ok) {
+      label.textContent = "done";
+      $("#job-status").textContent = "";
+      toast("Done"); onDone && onDone();
+    } else {
+      label.textContent = `failed: ${err || "unknown"}`;
+      label.classList.add("job-err");
+      $("#job-status").textContent = "";
+      toast(`Job failed: ${err || "unknown"}`, true);
+    }
+  };
+  const applyJob = (job) => {
+    if (job.status === "done") return finish(true);
+    if (job.status === "error") return finish(false, job.error);
+    show(job.progress, job.status === "queued" ? "queued" : job.stage);
+  };
+  $("#job-status").textContent = "starting…";
+  const es = new EventSource(`/api/jobs/events?job_id=${jobId}${AK_TOKEN ? `&token=${encodeURIComponent(AK_TOKEN)}` : ""}${AK_SESSION ? `&session=${encodeURIComponent(AK_SESSION)}` : ""}`);
   es.addEventListener("job", (ev0) => {
     const ev = JSON.parse(ev0.data);
     if (ev.update.type === "progress") {
-      fill.style.width = `${Math.round(ev.update.progress * 100)}%`;
-      $("#job-status").textContent = ev.update.stage;
+      show(ev.update.progress, ev.update.stage);
     } else if (ev.update.type === "done") {
-      es.close(); bar.hidden = true; $("#job-status").textContent = "";
-      toast("Done"); onDone && onDone();
+      finish(true);
     } else if (ev.update.type === "error") {
-      es.close(); bar.hidden = true;
-      $("#job-status").textContent = "";
-      toast(`Job failed: ${ev.update.error}`, true);
+      finish(false, ev.update.error);
     }
   });
+  es.onerror = () => { if (!finished) $("#job-status").textContent = "reconnecting…"; };
+  // Poll fallback: SSE can miss early events or drop silently.
+  const poll = setInterval(() => {
+    api.get(`/jobs/${jobId}`).then((d) => applyJob(d.job)).catch(() => {});
+  }, 2500);
+  api.get(`/jobs/${jobId}`).then((d) => applyJob(d.job)).catch(() => {});
+}
+
+// Re-attach to a running pipeline job after reload, and surface the outcome
+// of a job that finished while the page was closed.
+async function resumeJobWatch() {
+  try {
+    const { jobs } = await api.get("/jobs");
+    const mine = (jobs || []).filter((j) => j.project_id === id);
+    const active = mine
+      .filter((j) => j.status === "queued" || j.status === "running")
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    if (active) {
+      const bar = active.kind === "transcribe" ? $("#asr-progress") : $("#sep-progress");
+      watchJob(active.id, bar, () => load());
+      return;
+    }
+    // No active job: show a recent failure persistently (toasts are transient).
+    const failed = mine
+      .filter((j) => j.status === "error" && Date.now() / 1000 - j.created_at < 3600)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    if (failed) {
+      const bar = failed.kind === "transcribe" ? $("#asr-progress") : $("#sep-progress");
+      let label = bar.parentElement.querySelector(".job-label");
+      if (!label) {
+        label = document.createElement("span");
+        label.className = "meta job-label";
+        bar.after(label);
+      }
+      label.textContent = `failed: ${failed.error || "unknown"}`;
+      label.classList.add("job-err");
+    }
+  } catch {}
 }
 
 $("#sep-btn").addEventListener("click", async () => {
@@ -624,16 +749,20 @@ $("#pf-rec").addEventListener("click", () => (recorder && recorder.state === "re
 function loadCover() {
   const img = $("#pf-cover");
   img.hidden = true;
+  const show = (src) => {
+    img.onload = () => { img.hidden = false; };
+    img.onerror = () => { img.hidden = true; };
+    img.src = src;
+  };
+  // Bundled cover (cover.png/jpg/...) wins over iTunes lookup.
+  if (project.cover_url) { show(withToken(project.cover_url)); return; }
   const q = [project.artist, project.title].filter(Boolean).join(" ");
   if (!q) return;
   fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=1`)
     .then((r) => r.json())
     .then((d) => {
       const url = d.results?.[0]?.artworkUrl100;
-      if (!url) return;
-      img.onload = () => { img.hidden = false; };
-      img.onerror = () => { img.hidden = true; };
-      img.src = url.replace("100x100bb", "600x600bb");
+      if (url) show(url.replace("100x100bb", "600x600bb"));
     })
     .catch(() => {});
 }
@@ -688,6 +817,15 @@ function buildPfStrip() {
   strip.style.transition = "";
   pfInstantScroll = true;
   const colors = speakerColorMap();
+  // Subtle marker for the instrumental intro: only when the first line
+  // starts noticeably after t=0. Not part of pfRows — purely decorative.
+  const firstStart = lyricLines?.[0]?.start ?? 0;
+  if (firstStart > 1.0) {
+    const intro = document.createElement("div");
+    intro.className = "pf-intro";
+    intro.innerHTML = `<i></i><span>intro · ${fmtT(firstStart)}</span><i></i>`;
+    strip.appendChild(intro);
+  }
   pfRows = (lyricLines || []).map((line) => {
     const row = document.createElement("div");
     row.className = "pf-row";
@@ -948,16 +1086,34 @@ function hashHue(str) {
   return h % 360;
 }
 
-async function extractCoverColor() {
-  const q = [project.artist, project.title].filter(Boolean).join(" ");
-  if (!q) return null;
-  try {
-    const d = await (await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=1`)).json();
-    const url = d.results?.[0]?.artworkUrl100;
-    if (!url) return null;
+function loadImg(url, crossOrigin = false) {
+  return new Promise((res, rej) => {
     const img = new Image();
-    img.crossOrigin = "anonymous";
-    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url.replace("100x100bb", "600x600bb"); });
+    if (crossOrigin) img.crossOrigin = "anonymous";
+    img.onload = () => res(img);
+    img.onerror = rej;
+    img.src = url;
+  });
+}
+
+async function extractCoverColor() {
+  // Candidate cover URLs: bundled cover first, then iTunes artwork.
+  const urls = [];
+  if (project.cover_url) urls.push(withToken(project.cover_url));
+  const q = [project.artist, project.title].filter(Boolean).join(" ");
+  if (q) {
+    try {
+      const d = await (await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=1`)).json();
+      const url = d.results?.[0]?.artworkUrl100;
+      if (url) urls.push(url.replace("100x100bb", "600x600bb"));
+    } catch { /* ignore */ }
+  }
+  let img = null;
+  for (let i = 0; i < urls.length && !img; i++) {
+    try { img = await loadImg(urls[i], i > 0); } catch { /* try next */ }
+  }
+  if (!img) return null;
+  try {
     const c = document.createElement("canvas");
     c.width = c.height = 64;
     const ctx = c.getContext("2d", { willReadFrequently: true });
@@ -978,6 +1134,7 @@ async function extractCoverColor() {
 
 let autoThemed = false;
 async function autoTheme() {
+  if (project.library && !AK_SESSION) return; // read-only: theme can't be saved
   const btn = $("#theme-auto");
   btn.disabled = true;
   const old = btn.textContent;
@@ -1004,12 +1161,14 @@ async function autoTheme() {
 }
 $("#theme-auto").addEventListener("click", autoTheme);
 function maybeAutoTheme() {
+  if (project.library && !AK_SESSION) return;
   if (!autoThemed && !(project.karaoke_theme?.accent)) autoTheme();
 }
 
 // Fill in missing per-speaker colors derived from the accent hue
 // (golden-angle rotation). Manual colors are never overwritten.
 async function ensureSpeakerTheme() {
+  if (project.library && !AK_SESSION) return;
   if (!lyricSpeakers.length) return;
   const kt = project.karaoke_theme || {};
   if (!kt.accent) return; // autoTheme covers this case

@@ -257,6 +257,8 @@ a.badge:hover { color: #fff; background: var(--accent); border-color: var(--acce
   height: 8px; background: var(--line); overflow: hidden;
   clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
 }
+.job-label { white-space: nowrap; }
+.job-label.job-err { color: var(--warn); }
 .progress > div {
   height: 100%; width: 0;
   background: repeating-linear-gradient(90deg, var(--accent) 0 10px, transparent 10px 14px);
@@ -559,4 +561,68 @@ input[type="color"] {
   main { padding: 14px 14px 48px; }
   header { padding: 14px 16px 8px; }
   .ko-stage { padding: 0 20px; }
+}
+
+/* read-only (library) projects: hidden write controls */
+.ro-hide { display: none !important; }
+
+/* ===== top nav ===== */
+.topnav { display: flex; gap: 4px; margin-left: 18px; }
+.topnav a {
+  color: var(--muted); text-decoration: none; font-size: 12px; font-weight: 700;
+  letter-spacing: .18em; text-transform: uppercase; padding: 6px 12px;
+  border: 1px solid transparent; transition: all .15s;
+  clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+}
+.topnav a:hover { color: var(--text); border-color: var(--line); }
+.topnav a.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+
+/* ===== library ===== */
+.lib-searchrow { display: flex; align-items: center; gap: 14px; }
+.lib-searchrow input {
+  flex: 1; max-width: 420px;
+  background: var(--panel); border: 1px solid var(--line); color: var(--text);
+  font: inherit; font-weight: 600; padding: 10px 14px; outline: none;
+  clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+  transition: border-color .15s;
+}
+.lib-searchrow input:focus { border-color: var(--accent); }
+.lib-grid {
+  display: grid; gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+}
+.lib-card {
+  display: flex; flex-direction: column; gap: 0;
+  background: linear-gradient(180deg, var(--panel), var(--bg2));
+  border: 1px solid var(--line); text-decoration: none; color: var(--text);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+  transition: border-color .15s, transform .15s;
+  overflow: hidden;
+}
+.lib-card:hover { border-color: var(--accent); transform: translateY(-2px); }
+.lib-cover {
+  width: 100%; aspect-ratio: 1; object-fit: cover; display: block;
+  background: var(--line);
+}
+.lib-cover-fb {
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, var(--accent-soft), var(--bg2));
+  color: var(--accent); font-size: 42px;
+}
+.lib-info { padding: 10px 12px 12px; display: grid; gap: 4px; }
+.lib-title {
+  font-weight: 700; font-size: 15px; letter-spacing: .02em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.lib-badges { display: flex; gap: 5px; }
+
+/* instrumental intro marker on the karaoke strip */
+.pf-intro {
+  height: 30px; display: flex; align-items: center; gap: 12px;
+  opacity: .5; user-select: none;
+}
+.pf-intro i { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--line) 30%, var(--line) 70%, transparent); }
+.pf-intro span {
+  font-size: 10px; font-weight: 700; letter-spacing: .3em; text-transform: uppercase;
+  color: var(--muted); white-space: nowrap;
 }

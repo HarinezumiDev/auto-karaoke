@@ -1,0 +1,123 @@
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+/// Extract a project archive into `dest` with zip-bomb guards.
+/// Returns the directory that holds the archive's top-level content
+/// (strips a single common root folder if present).
+pub fn extract_archive(
+    state: &AppState,
+    zip_path: &Path,
+    dest: &Path,
+) -> ApiResult<PathBuf> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| ApiError::BadRequest(format!("invalid zip archive: {e}")))?;
+
+    let limits = &state.config.uploads;
+    if archive.len() as u64 > limits.max_archive_files {
+        return Err(ApiError::BadRequest(format!(
+            "archive has too many entries (max {})",
+            limits.max_archive_files
+        )));
+    }
+
+    let mut total: u64 = 0;
+    let max_extract = limits.max_extract_mb << 20;
+    let mut written: Vec<PathBuf> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)
+            .map_err(|e| ApiError::BadRequest(format!("cannot read archive entry {i}: {e}")))?;
+        let name = entry.name().to_string();
+        if name.ends_with('/') || name.is_empty() {
+            continue;
+        }
+        // Reject traversal / absolute paths / symlinks.
+        let rel = Path::new(&name);
+        if rel.is_absolute()
+            || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+            || entry.is_dir()
+            || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
+        {
+            return Err(ApiError::BadRequest(format!("unsafe path in archive: {name}")));
+        }
+        total += entry.size();
+        if total > max_extract {
+            return Err(ApiError::BadRequest(format!(
+                "archive expands beyond {} MiB",
+                limits.max_extract_mb
+            )));
+        }
+        let out = dest.join(rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut buf)?;
+        if buf.len() as u64 != entry.size() {
+            return Err(ApiError::BadRequest("archive entry size mismatch".into()));
+        }
+        std::fs::write(&out, &buf)?;
+        written.push(rel.to_path_buf());
+    }
+
+    // Strip a single common root folder ("myproject/..." -> contents).
+    strip_common_root(dest, &written)
+}
+
+/// If every written path shares one leading directory, move contents up one level
+/// and return the new content root. Otherwise returns `dest` itself.
+fn strip_common_root(dest: &Path, written: &[PathBuf]) -> ApiResult<PathBuf> {
+    let Some(first) = written.first() else {
+        return Ok(dest.to_path_buf());
+    };
+    let Some(root) = first.components().next().and_then(|c| match c {
+        Component::Normal(s) => Some(s.to_os_string()),
+        _ => None,
+    }) else {
+        return Ok(dest.to_path_buf());
+    };
+    let all_under = written.iter().all(|p| p.components().next()
+        .is_some_and(|c| matches!(c, Component::Normal(s) if s == root)));
+    if !all_under {
+        return Ok(dest.to_path_buf());
+    }
+
+    // Move everything from dest/root/* up to dest/, then remove the empty root.
+    let src = dest.join(&root);
+    for entry in std::fs::read_dir(&src)? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        if target.exists() {
+            return Err(ApiError::BadRequest("archive has conflicting root entries".into()));
+        }
+        std::fs::rename(entry.path(), &target)?;
+    }
+    std::fs::remove_dir(&src)?;
+    Ok(dest.to_path_buf())
+}
+
+/// Find the first audio file under `root` (depth-first, deterministic order).
+pub fn find_audio(root: &Path) -> Option<PathBuf> {
+    const EXTS: &[&str] = &["wav", "mp3", "m4a", "flac", "ogg", "aac", "opus", "aiff"];
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files: Vec<PathBuf> = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
+            {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    files.into_iter().next()
+}

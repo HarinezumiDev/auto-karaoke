@@ -15,6 +15,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 # quality -> list of model filenames (audio-separator / UVR ecosystem).
@@ -30,10 +32,49 @@ MODELS = {
 }
 
 
-def emit(progress, stage, **extra):
+# Current progress window: emit() sets [p0, p1) so stderr tqdm percentages
+# (model/HF downloads) map onto the real overall job progress.
+_CUR = {"p0": 0.0, "p1": 0.98, "stage": "working", "hold": 0.0}
+
+
+def _raw(progress, stage, **extra):
     payload = {"progress": progress, "stage": stage}
     payload.update(extra)
     print("AK_PROGRESS " + json.dumps(payload), flush=True)
+
+
+def emit(progress, stage, **extra):
+    _raw(progress, stage, **extra)
+    _CUR["p0"] = progress
+    _CUR["p1"] = min(progress + 0.3, 0.98)
+    _CUR["stage"] = stage
+    _CUR["hold"] = progress
+
+
+class _StderrTee:
+    """Forward stderr while translating tqdm 'NN%' redraws into AK_PROGRESS.
+
+    audio-separator / huggingface_hub draw download progress on stderr; without
+    this the job bar sits dead for minutes during first-run downloads.
+    """
+
+    def __init__(self):
+        self._real = sys.stderr
+        self._tail = ""
+
+    def write(self, s):
+        self._real.write(s)
+        self._real.flush()
+        self._tail = (self._tail + s)[-2048:]
+        m = re.findall(r"(\d{1,3})%\s*\|", self._tail)
+        if m:
+            pct = min(100, int(m[-1])) / 100.0
+            prog = _CUR["p0"] + (_CUR["p1"] - _CUR["p0"]) * pct
+            _raw(prog, f"{_CUR['stage']} — {int(pct * 100)}%")
+        return len(s)
+
+    def flush(self):
+        self._real.flush()
 
 
 def emit_result(**kw):
@@ -67,7 +108,8 @@ def normalize_outputs(outputs: dict) -> dict:
     return result
 
 
-def run_separator(input_path: str, model: str, model_dir: str, work_dir: Path) -> dict:
+def run_separator(input_path: str, model: str, model_dir: str, work_dir: Path,
+                  base: float, span: float) -> dict:
     from audio_separator.separator import Separator
 
     sep = Separator(
@@ -76,9 +118,30 @@ def run_separator(input_path: str, model: str, model_dir: str, work_dir: Path) -
         output_dir=str(work_dir),
         output_format="wav",
     )
+    cached = (Path(model_dir) / model).is_file() or any(
+        p.name.startswith(model) or model in p.name
+        for p in Path(model_dir).iterdir()
+    ) if Path(model_dir).is_dir() else False
+    emit(base, f"{'loading' if cached else 'downloading'} model {model}")
     sep.load_model(model_filename=model)
-    outputs = sep.separate(input_path)
-    return {str(k): str(v) for k, v in outputs.items()}
+    emit(base + span * 0.45, f"model {model} loaded")
+    raw = sep.separate(input_path)
+
+    # audio-separator may return bare filenames relative to output_dir.
+    def resolve(p) -> str:
+        path = Path(str(p))
+        if path.is_file():
+            return str(path)
+        for base in (Path(work_dir), Path.cwd()):
+            cand = base / path.name
+            if cand.is_file():
+                return str(cand)
+        return str(path)
+
+    # Newer audio-separator returns a list of output paths; older returned a dict.
+    if isinstance(raw, dict):
+        return {str(k): resolve(v) for k, v in raw.items()}
+    return {Path(str(p)).stem: resolve(p) for p in raw}
 
 
 def resample_to_48k(src: str, dst: Path) -> None:
@@ -129,6 +192,17 @@ def main() -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     tmp.mkdir(parents=True, exist_ok=True)
 
+    sys.stderr = _StderrTee()
+
+    # Heartbeat: long inference emits no percent — report real elapsed time.
+    def heartbeat():
+        t0 = time.time()
+        while True:
+            time.sleep(20)
+            _raw(_CUR["hold"], f"{_CUR['stage']} — {int(time.time() - t0)}s elapsed")
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+
     models = MODELS[args.quality]
     per_model = []  # list of normalized {kind: path}
     n = len(models)
@@ -136,11 +210,10 @@ def main() -> int:
     for i, model in enumerate(models):
         base = 0.15 + 0.65 * (i / n)
         span = 0.65 / n
-        emit(base, f"loading model {model}")
         work = tmp / f"m{i}"
         work.mkdir(parents=True, exist_ok=True)
         try:
-            outputs = run_separator(args.input, model, args.model_dir, work)
+            outputs = run_separator(args.input, model, args.model_dir, work, base, span)
         except Exception as e:
             emit(base, f"model {model} failed: {e}")
             return 2

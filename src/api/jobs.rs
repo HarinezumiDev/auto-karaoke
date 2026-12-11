@@ -116,6 +116,11 @@ pub async fn finish_job(state: &AppState, id: &str, status: JobStatus, result: O
         job.result = result.clone();
         job.error = error.clone();
         job.progress = if status == JobStatus::Done { 1.0 } else { job.progress };
+        if status == JobStatus::Done {
+            job.stage = "done".into();
+        } else if status == JobStatus::Error {
+            job.stage = "error".into();
+        }
         let _ = state.job_events.send(JobEvent {
             job_id: id.to_string(),
             update: match status {

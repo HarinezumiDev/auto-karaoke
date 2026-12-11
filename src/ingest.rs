@@ -54,24 +54,30 @@ async fn ingest_inner(
     project_id: &str,
     params: &Value,
 ) -> ApiResult<ProjectMeta> {
-    let dir = state.project_dir(project_id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
-    let mut meta = storage::load_meta(&dir)?;
+    let dir = state
+        .resolve_project_dir(project_id)
+        .ok_or(ApiError::NotFound)?;
+    // Tolerate a missing placeholder meta (zip uploads skip it so an
+    // archive-provided project.json can land at the project root).
+    let mut meta = storage::load_meta(&dir).unwrap_or_else(|_| ProjectMeta {
+        id: project_id.to_string(),
+        created_at: crate::jobs::now_unix(),
+        ..Default::default()
+    });
 
     let source = params
         .get("source")
         .and_then(|s| s.as_str())
         .unwrap_or("file");
+    jobs::update_job(state, job_id, 0.01, "starting").await;
 
-    let original: PathBuf = match source {
+    let original: Option<PathBuf> = match source {
         "file" => {
             let rel = params
                 .get("path")
                 .and_then(|s| s.as_str())
                 .ok_or_else(|| ApiError::BadRequest("missing path".into()))?;
-            dir.join(rel)
+            Some(dir.join(rel))
         }
         "url" => {
             let url = params
@@ -79,14 +85,31 @@ async fn ingest_inner(
                 .and_then(|s| s.as_str())
                 .ok_or_else(|| ApiError::BadRequest("missing url".into()))?;
             let prefetched = params.get("meta");
-            download_youtube(state, job_id, &dir, url, prefetched, &mut meta).await?
+            Some(download_youtube(state, job_id, &dir, url, prefetched, &mut meta).await?)
+        }
+        "archive" => {
+            let rel = params
+                .get("path")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| ApiError::BadRequest("missing path".into()))?;
+            ingest_archive(state, job_id, &dir, rel, &mut meta).await?
         }
         _ => return Err(ApiError::BadRequest(format!("unknown source {source}"))),
+    };
+
+    let Some(original) = original else {
+        // Ready-made project: meta came from the archive's project.json.
+        meta.id = project_id.to_string();
+        ensure_theme(&dir, &mut meta).await;
+        storage::save_meta(&dir, &meta)?;
+        jobs::update_job(state, job_id, 1.0, "done").await;
+        return Ok(meta);
     };
 
     // Probe + extract working audio.
     jobs::update_job(state, job_id, 0.7, "probing").await;
     let probe = audio::probe(&original).await?;
+    audio::extract_cover(&original, &dir.join("cover.png")).await;
     if meta.title.is_empty() {
         let stem = original
             .file_stem()
@@ -111,6 +134,8 @@ async fn ingest_inner(
     meta.channels = probe.channels;
     meta.original_file = Some(original.file_name().unwrap().to_string_lossy().to_string());
 
+    ensure_theme(&dir, &mut meta).await;
+
     jobs::update_job(state, job_id, 0.85, "extracting audio").await;
     let working = dir.join("working.wav");
     audio::extract_working(&original, &working).await?;
@@ -119,6 +144,82 @@ async fn ingest_inner(
     storage::save_meta(&dir, &meta)?;
     jobs::update_job(state, job_id, 0.98, "finalizing").await;
     Ok(meta)
+}
+
+const COVER_NAMES: &[&str] = &[
+    "cover.png", "cover.jpg", "cover.jpeg", "cover.webp", "cover.gif",
+    "cover.avif", "cover.bmp", "cover.ico",
+];
+
+/// Derive the karaoke accent from the project's cover art, so even
+/// read-only library projects arrive fully themed — no client-side writes.
+async fn ensure_theme(dir: &Path, meta: &mut ProjectMeta) {
+    for name in COVER_NAMES {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(accent) = audio::image_accent(&path).await {
+            let mut kt = meta.karaoke_theme.take().unwrap_or_else(|| json!({}));
+            let empty = kt
+                .get("accent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            if empty {
+                kt["accent"] = json!(accent);
+            }
+            meta.karaoke_theme = Some(kt);
+        }
+        break;
+    }
+}
+
+/// Extract an uploaded zip into the project dir.
+/// Returns `Some(audio_path)` for plain audio archives (probe still runs),
+/// `None` when the archive is a ready-made project (project.json provided).
+async fn ingest_archive(
+    state: &AppState,
+    job_id: &str,
+    dir: &Path,
+    rel: &str,
+    meta: &mut ProjectMeta,
+) -> ApiResult<Option<PathBuf>> {
+    jobs::update_job(state, job_id, 0.1, "extracting archive").await;
+    let zip_path = dir.join(rel);
+    if !zip_path.is_file() {
+        return Err(ApiError::BadRequest("archive file missing".into()));
+    }
+    crate::archive::extract_archive(state, &zip_path, dir)?;
+
+    // Ready-made project: project.json at the archive root with usable audio.
+    let pj = dir.join("project.json");
+    if pj.is_file() {
+        let text = std::fs::read_to_string(&pj)?;
+        let mut m: ProjectMeta = serde_json::from_str(&text)
+            .map_err(|e| ApiError::BadRequest(format!("invalid project.json in archive: {e}")))?;
+        let playable = m
+            .working_audio
+            .as_ref()
+            .is_some_and(|r| dir.join(r).is_file())
+            || (m.instrumental.as_ref().is_some_and(|r| dir.join(r).is_file())
+                && m.vocals.as_ref().is_some_and(|r| dir.join(r).is_file()));
+        if !playable {
+            return Err(ApiError::BadRequest(
+                "archive project.json references no usable audio".into(),
+            ));
+        }
+        m.id = meta.id.clone();
+        if m.created_at == 0 {
+            m.created_at = crate::jobs::now_unix();
+        }
+        *meta = m;
+        return Ok(None);
+    }
+
+    let audio = crate::archive::find_audio(dir)
+        .ok_or_else(|| ApiError::BadRequest("archive contains no audio file".into()))?;
+    Ok(Some(audio))
 }
 
 /// Resolve a URL to video metadata (title/artist/duration/thumbnail) without downloading.
@@ -171,6 +272,35 @@ async fn download_youtube(
     meta.source_url = Some(url.to_string());
     let _ = storage::save_meta(dir, meta);
 
+    // Cover art: the video's own thumbnail is the real artwork for this track.
+    let thumb_url = meta_json
+        .get("thumbnail")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            meta_json
+                .get("thumbnails")
+                .and_then(|t| t.as_array())
+                .and_then(|a| a.last())
+                .and_then(|t| t.get("url"))
+                .and_then(|u| u.as_str())
+                .map(str::to_string)
+        });
+    if let Some(turl) = thumb_url {
+        if let Ok(resp) = state.http.get(&turl).send().await {
+            if let Ok(bytes) = resp.bytes().await {
+                let ext = turl
+                    .split(['?', '#'])
+                    .next()
+                    .and_then(|u| u.rsplit('.').next())
+                    .filter(|e| matches!(*e, "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif"))
+                    .unwrap_or("jpg");
+                let name = format!("cover.{}", if ext == "jpeg" { "jpg" } else { ext });
+                let _ = tokio::fs::write(dir.join(name), &bytes).await;
+            }
+        }
+    }
+
     // 2) Download bestaudio.
     jobs::update_job(state, job_id, 0.15, "downloading").await;
     let out_tpl = dir.join("source.%(ext)s");
@@ -180,6 +310,7 @@ async fn download_youtube(
         "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "--newline",
         "--no-part",
+        "--socket-timeout", "30",
         "-o",
     ])
     .arg(&out_tpl)
@@ -195,7 +326,17 @@ async fn download_youtube(
     let stdout = child.stdout.take().expect("piped stdout");
     let mut lines = BufReader::new(stdout).lines();
     let mut last_pct = 0.0f32;
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        // Kill the download if yt-dlp goes silent for 3 minutes (stalled connection).
+        let line = match tokio::time::timeout(std::time::Duration::from_secs(180), lines.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(ApiError::Internal(anyhow::anyhow!("yt-dlp output read failed: {e}"))),
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(ApiError::BadRequest("yt-dlp download stalled".into()));
+            }
+        };
         // yt-dlp --newline emits lines like: [download]  42.3% of ~4.00MiB
         if let Some(pct) = parse_download_pct(&line) {
             if pct > last_pct {
@@ -236,14 +377,18 @@ fn parse_download_pct(line: &str) -> Option<f32> {
 }
 
 async fn run_yt_dlp_json(bin: &Path, url: &str) -> ApiResult<Value> {
-    let out = tokio::process::Command::new(bin)
-        .args(["--no-playlist", "-J", "--no-warnings"])
-        .arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("yt-dlp spawn failed: {e}")))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new(bin)
+            .args(["--no-playlist", "-J", "--no-warnings"])
+            .arg(url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| ApiError::BadRequest("yt-dlp metadata timed out".into()))?
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("yt-dlp spawn failed: {e}")))?;
     if !out.status.success() {
         return Err(ApiError::BadRequest(format!(
             "yt-dlp metadata failed: {}",

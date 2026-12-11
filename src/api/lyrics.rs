@@ -45,10 +45,9 @@ pub async fn save(
     Path(id): Path<String>,
     Json(body): Json<SaveLyricsBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     if body.words.is_empty() {
         return Err(ApiError::BadRequest("empty lyrics".into()));
     }
@@ -76,10 +75,9 @@ pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let _ = tokio::fs::remove_file(dir.join("lyrics.json")).await;
     let _ = tokio::fs::remove_file(dir.join("lyrics.lrc")).await;
     if let Ok(mut meta) = storage::load_meta(&dir) {

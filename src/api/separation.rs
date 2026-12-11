@@ -32,10 +32,9 @@ pub async fn separate(
     Json(body): Json<SeparateBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     // validate project exists
-    let dir = state.project_dir(&id);
-    if !dir.is_dir() {
-        return Err(ApiError::NotFound);
-    }
+    state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
     let job_id = separation::enqueue_separation(&state, &id, &body.quality).await?;
     Ok(Json(json!({ "job_id": job_id })))
 }

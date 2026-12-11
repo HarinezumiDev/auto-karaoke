@@ -26,7 +26,9 @@ pub async fn enqueue_separation(
     if !valid_quality(quality) {
         return Err(ApiError::BadRequest(format!("unknown quality {quality}")));
     }
-    let dir = state.project_dir(project_id);
+    let dir = state
+        .resolve_project_dir(project_id)
+        .ok_or(ApiError::NotFound)?;
     let meta = storage::load_meta(&dir)?;
     if meta.working_audio.is_none() {
         return Err(ApiError::BadRequest("project has no working audio yet".into()));
@@ -49,6 +51,9 @@ pub async fn enqueue_separation(
 }
 
 async fn run_separation_job(state: AppState, job_id: String, project_id: String, quality: String) {
+    // Serialize heavy jobs per [jobs] max_concurrent; keep the job "queued" meanwhile.
+    jobs::update_job(&state, &job_id, 0.0, "queued").await;
+    let _permit = state.job_permits.acquire().await.expect("semaphore closed");
     match separation_inner(&state, &job_id, &project_id, &quality).await {
         Ok(meta) => {
             jobs::finish_job(
@@ -79,7 +84,9 @@ async fn separation_inner(
     project_id: &str,
     quality: &str,
 ) -> ApiResult<ProjectMeta> {
-    let dir = state.project_dir(project_id);
+    let dir = state
+        .resolve_project_dir(project_id)
+        .ok_or(ApiError::NotFound)?;
     let mut meta = storage::load_meta(&dir)?;
     let working = dir.join(meta.working_audio.clone().unwrap_or_else(|| "working.wav".into()));
     if !working.is_file() {
@@ -88,7 +95,7 @@ async fn separation_inner(
 
     // Python env (venv + audio-separator). First run downloads torch — slow.
     jobs::update_job(state, job_id, 0.02, "setting up python env").await;
-    let py = python_env::ensure_python(state).await?;
+    let py = python_env::ensure_python(state, Some(job_id)).await?;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")

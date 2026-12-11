@@ -1,7 +1,9 @@
 mod api;
+mod archive;
 mod audio;
 mod config;
 mod error;
+mod gate;
 mod ingest;
 mod jobs;
 mod lyrics;
@@ -24,8 +26,28 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let config = Config::from_env()?;
+    // Load .env (if present) before reading config/env overrides.
+    dotenvy::dotenv().ok();
+
+    let config = Config::load()?;
     config.ensure_dirs()?;
+
+    // Report tool availability to the journal/console, not the UI.
+    {
+        let tools = [
+            ("ffmpeg", which::which("ffmpeg").is_ok()),
+            ("ffprobe", which::which("ffprobe").is_ok()),
+            ("python3", which::which("python3").is_ok()),
+            ("yt-dlp", tools::ytdlp_available(&config)),
+        ];
+        for (name, ok) in tools {
+            if ok {
+                tracing::info!("tool {name}: ok");
+            } else {
+                tracing::warn!("tool {name}: MISSING");
+            }
+        }
+    }
 
     let state = AppState::new(config.clone()).await?;
     // Pre-fetch the bundled yt-dlp binary in the background.
