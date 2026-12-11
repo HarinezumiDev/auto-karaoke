@@ -147,6 +147,14 @@
         <label class="chk"><input type="checkbox" id="record-on-start"> record take when karaoke starts</label>
         <span class="meta" style="margin-left:auto">takes stay on this device until you upload</span>
       </div>
+      <div class="row" style="margin-top:14px;align-items:center">
+        <label class="lbl">Version</label>
+        <select id="karaoke-version">
+          <option value="instrumental">No vocals — instrumental</option>
+          <option value="working">With vocals — original</option>
+        </select>
+        <span class="meta" id="version-hint"></span>
+      </div>
       <div id="start-row" style="margin-top:16px;display:flex;gap:12px;align-items:center">
         <button id="start-karaoke" class="primary" style="font-size:16px;padding:14px 34px" disabled>Start karaoke</button>
         <span id="start-hint" class="meta">needs audio + (lyrics recommended)</span>
@@ -201,6 +209,27 @@
         <button id="pf-play" title="play/pause (Space)"><svg class="ic-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><svg class="ic-pause" viewBox="0 0 24 24" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></button>
         <button id="pf-fwd" title="+5s"><svg viewBox="0 0 24 24"><path d="M12 5V2l5 4-5 4V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z"/></svg></button>
         <button id="pf-rec" title="record (R)"><span class="rec-dot"></span></button>
+      </div>
+    </div>
+
+    <div id="pf-final" hidden>
+      <div class="pf-final-card">
+        <div class="pf-final-head">
+          <img id="pf-final-cover" alt="" hidden />
+          <div class="pf-final-titles">
+            <div id="pf-final-title"></div>
+            <div id="pf-final-artist" class="meta"></div>
+          </div>
+        </div>
+        <div id="pf-final-note" class="meta"></div>
+        <div id="pf-final-prog" class="progress" hidden><div></div></div>
+        <div id="pf-final-prog-label" class="meta"></div>
+        <audio id="pf-final-audio" controls hidden></audio>
+        <div class="pf-final-actions">
+          <button id="pf-final-back" class="ghost">← Back</button>
+          <button id="pf-final-render" class="primary" hidden>Render mix</button>
+          <a id="pf-final-dl" class="badge" hidden download>download .wav</a>
+        </div>
       </div>
     </div>
   </div>

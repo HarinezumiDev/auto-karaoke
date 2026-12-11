@@ -155,6 +155,78 @@ pub async fn mix(
     Ok(Json(json!({ "mix": meta.mixes.last().unwrap() })))
 }
 
+/// POST /api/projects/{id}/mixes — multipart "file": a mix rendered in the
+/// browser (instrumental + vocal). Stored as mixes/{id}.wav like server mixes.
+pub async fn upload_mix(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<serde_json::Value>> {
+    let dir = state
+        .resolve_project_dir(&id)
+        .ok_or(ApiError::NotFound)?;
+
+    let mut bytes: Option<bytes::Bytes> = None;
+    let mut ext = "wav".to_string();
+    let mut take_id = "local".to_string();
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        ApiError::BadRequest(format!("multipart error: {e}"))
+    })? {
+        match field.name() {
+            Some("take_id") => {
+                take_id = field.text().await.unwrap_or_else(|_| "local".into());
+            }
+            Some("file") => {
+                if let Some(fname) = field.file_name() {
+                    if let Some(e) = std::path::Path::new(fname).extension().and_then(|e| e.to_str()) {
+                        ext = e.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+                    }
+                }
+                if ext.is_empty() {
+                    ext = "wav".into();
+                }
+                bytes = Some(field.bytes().await.map_err(|e| {
+                    ApiError::BadRequest(format!("read failed: {e}"))
+                })?);
+            }
+            _ => {}
+        }
+    }
+    let Some(bytes) = bytes else {
+        return Err(ApiError::BadRequest("no file field".into()));
+    };
+    if bytes.is_empty() {
+        return Err(ApiError::BadRequest("empty mix".into()));
+    }
+
+    let mix_id = Uuid::new_v4().to_string();
+    let mixes_dir = dir.join("mixes");
+    tokio::fs::create_dir_all(&mixes_dir).await?;
+    let raw_path = mixes_dir.join(format!("{mix_id}.{ext}"));
+    tokio::fs::write(&raw_path, &bytes).await?;
+
+    let wav_path = if ext.eq_ignore_ascii_case("wav") {
+        raw_path.clone()
+    } else {
+        let p = mixes_dir.join(format!("{mix_id}.wav"));
+        audio::to_wav(&raw_path, &p).await?;
+        let _ = tokio::fs::remove_file(&raw_path).await;
+        p
+    };
+
+    let mut meta = storage::load_meta(&dir)?;
+    meta.mixes.push(crate::storage::MixMeta {
+        id: mix_id.clone(),
+        file: format!("mixes/{mix_id}.wav"),
+        take_id,
+        created_at: crate::jobs::now_unix(),
+    });
+    storage::save_meta(&dir, &meta)?;
+    let _ = wav_path;
+
+    Ok(Json(json!({ "mix": meta.mixes.last().unwrap() })))
+}
+
 /// DELETE /api/projects/{id}/takes/{take_id}
 pub async fn delete_take(
     State(state): State<AppState>,

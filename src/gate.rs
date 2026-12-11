@@ -128,7 +128,7 @@ pub async fn feature_gate(
         (!f.allow_transcription, "transcription is disabled")
     } else if path == "/projects/upload"
         || (path == "/projects" && method == Method::POST)
-        || (project_sub && method == Method::POST && (last == "takes" || last == "mix"))
+        || (project_sub && method == Method::POST && (last == "takes" || last == "mix" || last == "mixes"))
     {
         (!f.allow_uploads, "uploads are disabled")
     } else {

@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(api::takes::delete_take),
         )
         .route("/projects/{id}/mix", post(api::takes::mix))
+        .route("/projects/{id}/mixes", post(api::takes::upload_mix))
         .route("/lyrics/providers", get(api::lyrics::providers_list))
         .route("/lyrics/lookup", post(api::lyrics::lookup))
         .route("/projects/{id}/lyrics", post(api::lyrics::save).delete(api::lyrics::remove))

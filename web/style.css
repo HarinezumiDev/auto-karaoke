@@ -628,3 +628,26 @@ input[type="color"] {
   font-size: 9px; font-weight: 700; letter-spacing: .25em; text-transform: uppercase;
   color: var(--muted); white-space: nowrap;
 }
+
+/* ===== post-performance final panel ===== */
+#pf-final {
+  position: absolute; inset: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(6,6,8,.82); backdrop-filter: blur(6px);
+}
+#pf-final[hidden] { display: none; }
+.pf-final-card {
+  width: min(560px, 92vw);
+  background: var(--panel); border: 1px solid var(--line);
+  padding: 26px 28px;
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+}
+.pf-final-head { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
+.pf-final-head img { width: 56px; height: 56px; object-fit: cover; }
+.pf-final-titles #pf-final-title { font-size: 22px; font-weight: 700; line-height: 1.15; }
+#pf-final-artist { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; margin-top: 2px; }
+#pf-final-note { margin: 6px 0 14px; min-height: 1em; }
+#pf-final-prog { margin: 4px 0 6px; }
+#pf-final-prog-label { min-height: 1em; margin-bottom: 8px; }
+#pf-final-audio { width: 100%; margin: 6px 0 14px; }
+.pf-final-actions { display: flex; align-items: center; gap: 12px; }

@@ -172,6 +172,20 @@ function renderSources() {
   $("#sep-btn").textContent = project.instrumental ? "Re-separate" : "Separate stems";
   $("#start-karaoke").disabled = !project.working_audio;
   sel._ddSync?.();
+  syncVersionSelect();
+}
+
+// Karaoke version choice: instrumental needs separated stems.
+function syncVersionSelect() {
+  const sel = $("#karaoke-version");
+  const instOpt = [...sel.options].find((o) => o.value === "instrumental");
+  instOpt.disabled = !project.instrumental;
+  $("#version-hint").textContent = project.instrumental ? "" : "needs stems — run separation";
+  const saved = localStorage.getItem("ak-karaoke-version");
+  sel.value = saved === "working" || (saved === "instrumental" && project.instrumental)
+    ? saved
+    : project.instrumental ? "instrumental" : "working";
+  sel._ddSync?.();
 }
 
 $("#source-select").addEventListener("change", () => setPlayerSource($("#source-select").value));
@@ -677,6 +691,8 @@ function renderMixes() {
 
 let actx = null, stream = null, dest = null, recorder = null, chunks = [];
 let nodes = {};
+let recOffsetSec = 0;   // player position when recording started (mix alignment)
+let lastTake = null;    // {id, blob, offsetSec} of the most recent take this session
 
 function makeIR(ctx, seconds = 1.8, decay = 3.5) {
   const rate = ctx.sampleRate, len = rate * seconds;
@@ -743,6 +759,7 @@ async function startRec() {
   try {
     await initAudio();
     await actx.resume();
+    recOffsetSec = player.currentTime || 0;
     chunks = [];
     const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
     recorder = new MediaRecorder(dest.stream, { mimeType: mime, audioBitsPerSecond: 192000 });
@@ -751,11 +768,24 @@ async function startRec() {
       const blob = new Blob(chunks, { type: mime });
       const takeId = crypto.randomUUID();
       const dur = player.duration ? player.currentTime : 0;
+      lastTake = { id: takeId, blob, offsetSec: recOffsetSec };
       try {
-        await idbPut({ key: takeKey(takeId), id: takeId, blob, createdAt: Date.now(), durationMs: Math.round(dur * 1000) });
-        toast("Take saved on this device");
-        renderLocalTakes();
+        await idbPut({ key: takeKey(takeId), id: takeId, blob, createdAt: Date.now(), durationMs: Math.round(dur * 1000), offsetSec: recOffsetSec });
       } catch (e) { toast(`Local save failed: ${e.message}`, true); }
+      // Takes belong to the project — upload right away when the server
+      // allows it; otherwise the local copy stays for manual upload.
+      const canUpload = !FEATURES || FEATURES.allow_uploads || IS_ADMIN;
+      if (canUpload) {
+        try {
+          const fd = new FormData();
+          fd.append("file", blob, "take.webm");
+          await api.req("POST", `/projects/${id}/takes`, fd, true);
+          await idbDel(takeKey(takeId));
+          toast("Take saved to project");
+          load();
+        } catch { /* stays local — upload later from Local takes */ }
+      }
+      renderLocalTakes();
       setRecUI(false);
     };
     recorder.start(250);
@@ -778,10 +808,11 @@ function openPerf() {
   $("#pf-title").textContent = project.title || project.id.slice(0, 8);
   $("#pf-artist").textContent = project.artist || "";
   loadCover();
-  if (project.instrumental) $("#source-select").value = "instrumental";
-  else $("#source-select").value = "working";
-  setPlayerSource($("#source-select").value);
+  const want = $("#karaoke-version").value === "instrumental" && project.instrumental ? "instrumental" : "working";
+  $("#source-select").value = want;
+  setPlayerSource(want);
   $("#source-select")._ddSync?.();
+  localStorage.setItem("ak-karaoke-version", want);
   applyPerfAccent();
   buildPfStrip();
   perfView.dataset.anim = lyricAnim;
@@ -791,6 +822,7 @@ function openPerf() {
 }
 function closePerf() {
   perfView.hidden = true;
+  pfFinal.hidden = true;
   clearPfStrip();
   $("#view-setup").style.display = "";
   document.querySelector("header").style.display = "";
@@ -845,9 +877,186 @@ $("#pf-seek").addEventListener("click", (e) => {
 
 document.addEventListener("keydown", (e) => {
   if (perfView.hidden) return;
-  if (e.code === "Escape") closePerf();
+  if (e.code === "Escape") { if (!$("#pf-final").hidden) { $("#pf-final").hidden = true; } else closePerf(); }
   else if (e.code === "Space") { e.preventDefault(); player.paused ? player.play() : player.pause(); }
   else if (e.code === "KeyR") { (recorder && recorder.state === "recording") ? stopRec() : startRec(); }
+});
+
+// ---- post-performance final panel ----
+
+const pfFinal = $("#pf-final");
+
+function showFinal() {
+  $("#pf-final-title").textContent = project.title || project.id.slice(0, 8);
+  $("#pf-final-artist").textContent = project.artist || "";
+  const img = $("#pf-final-cover");
+  img.hidden = true;
+  const src = $("#pf-cover").getAttribute("src");
+  if (src) { img.src = src; img.hidden = false; }
+  const hasInst = !!project.instrumental;
+  $("#pf-final-render").hidden = !(lastTake && hasInst);
+  $("#pf-final-dl").hidden = true;
+  $("#pf-final-audio").hidden = true;
+  $("#pf-final-prog").hidden = true;
+  $("#pf-final-prog-label").textContent = "";
+  $("#pf-final-note").textContent = !lastTake
+    ? "No take recorded this run."
+    : hasInst
+      ? "Take recorded — render it over the instrumental below."
+      : "Take recorded — needs an instrumental stem (run separation) to render.";
+  pfFinal.hidden = false;
+}
+
+player.addEventListener("ended", () => {
+  if (perfView.hidden) return;
+  if (recorder && recorder.state === "recording") stopRec();
+  // Give recorder.onstop a moment to stash lastTake before showing the panel.
+  setTimeout(showFinal, 600);
+});
+$("#pf-final-back").addEventListener("click", () => { pfFinal.hidden = true; closePerf(); });
+
+// ---- client-side mix render: instrumental + recorded vocal, all in-browser ----
+
+async function fetchBuf(url, onFrac) {
+  const r = await fetch(url);
+  if (!r.ok || !r.body) return r.arrayBuffer();
+  const total = +r.headers.get("content-length") || 0;
+  const reader = r.body.getReader();
+  const parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    if (total) onFrac?.(got / total);
+  }
+  const ab = new ArrayBuffer(got);
+  const u8 = new Uint8Array(ab);
+  let o = 0;
+  for (const p of parts) { u8.set(p, o); o += p.length; }
+  return ab;
+}
+
+// PCM16 stereo WAV, encoded in chunks so progress is real.
+function encodeWav(buf, onFrac) {
+  return new Promise((resolve) => {
+    const sr = buf.sampleRate, len = buf.length;
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
+    const dataSize = len * 4;
+    const ab = new ArrayBuffer(44 + dataSize);
+    const v = new DataView(ab);
+    const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    wstr(0, "RIFF"); v.setUint32(4, 36 + dataSize, true); wstr(8, "WAVE");
+    wstr(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 2, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+    wstr(36, "data"); v.setUint32(40, dataSize, true);
+    let off = 44;
+    const BLOCK = 1 << 21;
+    const step = (start) => {
+      const end = Math.min(len, start + BLOCK);
+      for (let i = start; i < end; i++) {
+        let l = ch0[i], r = ch1[i];
+        if (l > 1) l = 1; else if (l < -1) l = -1;
+        if (r > 1) r = 1; else if (r < -1) r = -1;
+        v.setInt16(off, l < 0 ? l * 0x8000 : l * 0x7fff, true); off += 2;
+        v.setInt16(off, r < 0 ? r * 0x8000 : r * 0x7fff, true); off += 2;
+      }
+      onFrac?.(end / len);
+      if (end < len) setTimeout(() => step(end), 0);
+      else resolve(new Blob([ab], { type: "audio/wav" }));
+    };
+    step(0);
+  });
+}
+
+function uploadMix(blob, takeId, onFrac) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/projects/${id}/mixes`);
+    for (const [k, val] of Object.entries(authHeaders())) xhr.setRequestHeader(k, val);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onFrac?.(e.loaded / e.total); };
+    xhr.onload = () => {
+      try {
+        const d = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300) resolve(d);
+        else reject(new Error(d.error || xhr.statusText));
+      } catch { reject(new Error(xhr.statusText)); }
+    };
+    xhr.onerror = () => reject(new Error("network error"));
+    const fd = new FormData();
+    fd.append("take_id", takeId);
+    fd.append("file", blob, "mix.wav");
+    xhr.send(fd);
+  });
+}
+
+$("#pf-final-render").addEventListener("click", async () => {
+  if (!lastTake || !project.instrumental) return;
+  const btn = $("#pf-final-render");
+  const bar = $("#pf-final-prog"), lbl = $("#pf-final-prog-label");
+  btn.disabled = true;
+  const prog = (f, s) => {
+    bar.hidden = false;
+    bar.querySelector("div").style.width = `${Math.round(Math.min(1, Math.max(0, f)) * 100)}%`;
+    lbl.textContent = s || "";
+  };
+  try {
+    prog(0.02, "loading instrumental…");
+    const instBytes = await fetchBuf(fileUrl(project.instrumental), (f) => prog(0.02 + f * 0.13, `loading instrumental — ${Math.round(f * 100)}%`));
+    const dec = new OfflineAudioContext(2, 1, 48000);
+    prog(0.18, "decoding instrumental…");
+    const inst = await dec.decodeAudioData(instBytes);
+    prog(0.3, "loading vocal take…");
+    const vocBytes = await lastTake.blob.arrayBuffer();
+    prog(0.38, "decoding vocal…");
+    const voc = await dec.decodeAudioData(vocBytes);
+    prog(0.5, "mixing…");
+    const sr = inst.sampleRate;
+    const mctx = new OfflineAudioContext(2, Math.max(1, Math.ceil(inst.duration * sr)), sr);
+    const ig = mctx.createGain(); ig.gain.value = 0.9;
+    const isrc = mctx.createBufferSource(); isrc.buffer = inst;
+    const hp = mctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 80;
+    const vg = mctx.createGain(); vg.gain.value = 1.0;
+    const vsrc = mctx.createBufferSource(); vsrc.buffer = voc;
+    const comp = mctx.createDynamicsCompressor();
+    comp.threshold.value = -12; comp.knee.value = 20; comp.ratio.value = 8;
+    comp.attack.value = 0.003; comp.release.value = 0.25;
+    isrc.connect(ig); ig.connect(comp);
+    vsrc.connect(hp); hp.connect(vg); vg.connect(comp);
+    comp.connect(mctx.destination);
+    isrc.start(0);
+    vsrc.start(Math.max(0, lastTake.offsetSec || 0));
+    prog(0.55, "rendering…");
+    const mixed = await mctx.startRendering();
+    prog(0.6, "encoding wav…");
+    const wavBlob = await encodeWav(mixed, (f) => prog(0.6 + f * 0.3, `encoding — ${Math.round(f * 100)}%`));
+    let saved = false;
+    try {
+      prog(0.92, "uploading mix…");
+      await uploadMix(wavBlob, lastTake.id, (f) => prog(0.92 + f * 0.07, `uploading — ${Math.round(f * 100)}%`));
+      saved = true;
+    } catch (e) {
+      lbl.textContent = `upload failed (${e.message}) — mix kept locally`;
+    }
+    prog(1, saved ? "saved to project" : "rendered");
+    const url = URL.createObjectURL(wavBlob);
+    const au = $("#pf-final-audio");
+    au.hidden = false; au.src = url;
+    const dl = $("#pf-final-dl");
+    dl.hidden = false;
+    dl.href = url;
+    dl.download = `${(project.title || "mix").replace(/[^\w\- ]+/g, "_")}.wav`;
+    toast(saved ? "Mix saved to project" : "Mix rendered — download below");
+    if (saved) load();
+  } catch (e) {
+    bar.hidden = true;
+    lbl.textContent = "";
+    toast(`Render failed: ${e.message}`, true);
+  }
+  btn.disabled = false;
 });
 
 // ---- karaoke lyric sync: continuous scrolling strip ----
@@ -1102,7 +1311,7 @@ function enhanceSelect(sel) {
   sync();
 }
 
-for (const s of ["#source-select", "#quality", "#asr-model", "#asr-device"]) enhanceSelect($(s));
+for (const s of ["#source-select", "#karaoke-version", "#quality", "#asr-model", "#asr-device"]) enhanceSelect($(s));
 
 // ---- separation quality details ----
 
