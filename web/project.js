@@ -90,9 +90,11 @@ async function load() {
   $("#title").textContent = p.title || p.id.slice(0, 8);
   if (p.library) {
     $("#back-link").href = "/library";
-    // Takes/mixes/record-on-start are per-user artifacts — meaningless on a
-    // shared library track (record_on_start lives in project meta = global).
-    for (const s of ["#local-takes-panel", "#server-takes-panel", "#mixes-panel", "#record-row"]) {
+    // Takes/mixes are per-user artifacts — meaningless on a shared library
+    // track. record_on_start stays visible to admins (they can write meta).
+    const libHide = ["#local-takes-panel", "#server-takes-panel", "#mixes-panel"];
+    if (!IS_ADMIN) libHide.push("#record-row");
+    for (const s of libHide) {
       $(s)?.classList.add("ro-hide");
     }
     if (!IS_ADMIN) {
@@ -803,6 +805,8 @@ const perfView = $("#perf-view");
 function openPerf() {
   if (!project.working_audio) return;
   perfView.hidden = false;
+  pfFinal.hidden = true;
+  finalPending = false;
   $("#view-setup").style.display = "none";
   document.querySelector("header").style.display = "none";
   $("#pf-title").textContent = project.title || project.id.slice(0, 8);
@@ -907,11 +911,25 @@ function showFinal() {
   pfFinal.hidden = false;
 }
 
+let finalPending = false;
+function queueFinal() {
+  if (finalPending || perfView.hidden) return;
+  finalPending = true;
+  // Give recorder.onstop a moment to stash lastTake before showing the panel.
+  setTimeout(() => {
+    finalPending = false;
+    if (!perfView.hidden) showFinal();
+  }, 600);
+}
 player.addEventListener("ended", () => {
   if (perfView.hidden) return;
   if (recorder && recorder.state === "recording") stopRec();
-  // Give recorder.onstop a moment to stash lastTake before showing the panel.
-  setTimeout(showFinal, 600);
+  queueFinal();
+});
+player.addEventListener("pause", () => {
+  // Seeking to the very end and pausing (or a browser that skips 'ended')
+  // still counts as a finished performance.
+  if (player.duration && player.currentTime >= player.duration - 0.75) queueFinal();
 });
 $("#pf-final-back").addEventListener("click", () => { pfFinal.hidden = true; closePerf(); });
 
