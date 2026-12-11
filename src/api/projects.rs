@@ -47,6 +47,7 @@ fn project_json(state: &AppState, id: &str, dir: &std::path::Path, meta: &Projec
         "created_at": meta.created_at,
         "has_stems": meta.instrumental.is_some(),
         "has_lyrics": meta.lyrics_file.is_some(),
+        "karaoke_theme": meta.karaoke_theme,
         "library": state.is_library_dir(dir),
         "cover_url": cover_url(id, dir),
     })

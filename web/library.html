@@ -51,6 +51,22 @@
     <p id="lib-empty" class="meta" hidden>No songs found</p>
   </main>
 
+  <div id="lib-preview" class="lp-modal" hidden>
+    <div class="lp-backdrop"></div>
+    <div class="lp-card panel">
+      <button id="lp-close" class="lp-x" title="close">✕</button>
+      <img id="lp-cover" alt="" hidden />
+      <div id="lp-title" class="lp-title"></div>
+      <div id="lp-artist" class="meta"></div>
+      <div id="lp-meta" class="meta"></div>
+      <div id="lp-badges" class="lib-badges"></div>
+      <div class="lp-actions">
+        <button id="lp-add" class="primary">+ Add to projects</button>
+        <a id="lp-open" class="ghost btnlike" href="#">Open karaoke →</a>
+      </div>
+    </div>
+  </div>
+
   <script>
     window.__akHideSplash = () => {
       const s = document.getElementById("splash");

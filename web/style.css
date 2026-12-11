@@ -651,3 +651,42 @@ input[type="color"] {
 #pf-final-prog-label { min-height: 1em; margin-bottom: 8px; }
 #pf-final-audio { width: 100%; margin: 6px 0 14px; }
 .pf-final-actions { display: flex; align-items: center; gap: 12px; }
+
+/* library card add button + preview modal */
+.lib-card { position: relative; cursor: pointer; }
+.lib-add {
+  position: absolute; top: 10px; right: 10px; z-index: 2;
+  width: 30px; height: 30px; padding: 0;
+  border-radius: 50%; border: 1px solid var(--line);
+  background: rgba(0,0,0,.55); color: var(--text);
+  font-size: 17px; font-weight: 700; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  clip-path: none;
+}
+.lib-add:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); transform: none; box-shadow: none; }
+.lib-add.added { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+.lp-modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; }
+.lp-modal[hidden] { display: none; }
+.lp-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.72); backdrop-filter: blur(5px); }
+.lp-card { position: relative; z-index: 1; width: min(400px, 92vw); padding: 30px 26px 24px; text-align: center; }
+.lp-x {
+  position: absolute; top: 8px; right: 14px; z-index: 2;
+  background: none; border: none; color: var(--muted); font-size: 18px;
+  clip-path: none; padding: 4px 8px;
+}
+.lp-x:hover { color: var(--text); }
+#lp-cover { width: 190px; height: 190px; object-fit: cover; margin: 0 auto 16px; display: block; border: 1px solid var(--line); }
+.lp-title { font-size: 24px; font-weight: 700; letter-spacing: .02em; }
+#lp-artist { margin-top: 4px; }
+#lp-meta { margin-top: 6px; }
+#lp-badges { margin-top: 10px; justify-content: center; }
+.lp-actions { display: flex; gap: 12px; justify-content: center; align-items: center; margin-top: 20px; flex-wrap: wrap; }
+.btnlike {
+  display: inline-flex; align-items: center; padding: 10px 18px;
+  border: 1px solid var(--line); color: var(--text); text-decoration: none;
+  font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 12px;
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+}
+.btnlike:hover { border-color: var(--accent); color: var(--accent); }
+#lp-add.added { opacity: .7; }

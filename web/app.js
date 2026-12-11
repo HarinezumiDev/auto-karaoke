@@ -46,15 +46,29 @@ function fmtDuration(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+// Per-user saved library songs (added via /library "+" button).
+const MY_KEY = "ak-my-projects";
+function myProjects() {
+  try { return JSON.parse(localStorage.getItem(MY_KEY)) || []; } catch { return []; }
+}
+function removeMyProject(id) {
+  localStorage.setItem(MY_KEY, JSON.stringify(myProjects().filter((p) => p.id !== id)));
+}
+
 async function refreshProjects() {
   const { projects } = await api.get("/projects");
   const ul = $("#projects");
   ul.innerHTML = "";
-  if (!projects.length) {
+  const serverIds = new Set(projects.map((p) => p.id));
+  const mine = myProjects()
+    .filter((p) => !serverIds.has(p.id))
+    .map((p) => ({ ...p, library: true, _local: true }));
+  const all = [...projects, ...mine];
+  if (!all.length) {
     ul.innerHTML = `<li class="meta">No projects yet</li>`;
     return;
   }
-  for (const p of projects) {
+  for (const p of all) {
     const li = document.createElement("li");
     li.innerHTML = `
       <a class="status-dot" href="/project?id=${p.id}" title="open"></a>
@@ -63,13 +77,21 @@ async function refreshProjects() {
       ${p.has_stems ? `<span class="badge on">stems</span>` : ""}
       ${p.has_lyrics ? `<span class="badge on">lyrics</span>` : ""}
       ${p.library ? `<span class="badge">library</span>` : ""}
-      ${p.library ? "" : `<button class="ghost" data-del="${p.id}" title="delete"><svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`}`;
+      ${p._local
+        ? `<button class="ghost" data-del-local="${p.id}" title="remove from my projects"><svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`
+        : p.library ? "" : `<button class="ghost" data-del="${p.id}" title="delete"><svg viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`}`;
     ul.appendChild(li);
   }
   ul.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", async () => {
       if (!confirm("Delete project?")) return;
       await fetch(`/api/projects/${b.dataset.del}`, { method: "DELETE", headers: authHeaders() });
+      refreshProjects();
+    })
+  );
+  ul.querySelectorAll("[data-del-local]").forEach((b) =>
+    b.addEventListener("click", () => {
+      removeMyProject(b.dataset.delLocal);
       refreshProjects();
     })
   );

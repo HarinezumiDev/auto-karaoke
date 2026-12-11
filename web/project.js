@@ -90,11 +90,9 @@ async function load() {
   $("#title").textContent = p.title || p.id.slice(0, 8);
   if (p.library) {
     $("#back-link").href = "/library";
-    // Takes/mixes are per-user artifacts — meaningless on a shared library
-    // track. record_on_start stays visible to admins (they can write meta).
-    const libHide = ["#local-takes-panel", "#server-takes-panel", "#mixes-panel"];
-    if (!IS_ADMIN) libHide.push("#record-row");
-    for (const s of libHide) {
+    // Takes/mixes panels are per-user artifacts — meaningless on a shared
+    // library track. Theme/record prefs stay available (localStorage-backed).
+    for (const s of ["#local-takes-panel", "#server-takes-panel", "#mixes-panel"]) {
       $(s)?.classList.add("ro-hide");
     }
     if (!IS_ADMIN) {
@@ -128,7 +126,7 @@ function renderBadges() {
   if (project.working_audio) items.push(["audio", 1]);
   if (project.instrumental) items.push(["stems", 1]);
   if (project.vocals) items.push(["vocals stem", 1]);
-  if (project.lyrics_file) items.push(["lyrics", 1]);
+  if (project.lyrics_file || userPrefs().lyrics) items.push(["lyrics", 1]);
   if (project.subtitles_file) items.push(["subtitles", 1]);
   if (project.library) items.push([IS_ADMIN ? "library" : "library · read-only", 0]);
   b.innerHTML = items.map(([t, on]) => `<span class="badge${on ? " on" : ""}">${t}</span>`).join("");
@@ -144,17 +142,38 @@ function withToken(url) {
 
 function fileUrl(rel) { return withToken(`/api/projects/${id}/files/${rel}`); }
 
-// Library projects are read-only: hide every control that writes to the server.
+// Read-only shared projects (library, non-admin): cosmetic prefs — accent,
+// speaker colors, record-on-start — are kept per-user in localStorage and
+// never written to the shared project meta.
+function themeRO() { return !!(project && project.library && !IS_ADMIN); }
+function userPrefs() {
+  try { return JSON.parse(localStorage.getItem(`ak-pref-${id}`)) || {}; } catch { return {}; }
+}
+function saveUserPrefs(patch) {
+  localStorage.setItem(`ak-pref-${id}`, JSON.stringify({ ...userPrefs(), ...patch }));
+}
+function effKt() {
+  const kt = { ...(project.karaoke_theme || {}) };
+  if (themeRO()) {
+    const p = userPrefs();
+    if (p.accent) kt.accent = p.accent;
+    if (p.speakers) kt.speakers = { ...(kt.speakers || {}), ...p.speakers };
+  }
+  return kt;
+}
+function wantRecOnStart() { return themeRO() ? !!userPrefs().recStart : !!project.record_on_start; }
+
+// Library projects are read-only: hide controls that write shared project
+// data. Cosmetic prefs (theme, anim, speakers, record-on-start) stay — they
+// persist per-user via localStorage (see themeRO/userPrefs).
 function applyReadOnly() {
   document.body.classList.add("ro");
   for (const sel of [
-    "#meta-save", "#sep-btn", "#asr-btn", "#subs-as-lyrics", "#lyr-use",
-    "#perf-accent", "#theme-auto", "#record-on-start",
+    "#meta-save", "#sep-btn", "#asr-btn", "#subs-as-lyrics",
   ]) {
     const el = $(sel);
     if (el) el.closest("label")?.classList.add("ro-hide") || el.classList.add("ro-hide");
   }
-  document.querySelectorAll("#perf-setup .anim-btn, #perf-setup [data-acc], #speaker-colors").forEach((el) => el.classList.add("ro-hide"));
   $("#meta-artist").disabled = $("#meta-title").disabled = true;
 }
 
@@ -173,6 +192,7 @@ function renderSources() {
   $("#sep-btn").disabled = !project.working_audio;
   $("#sep-btn").textContent = project.instrumental ? "Re-separate" : "Separate stems";
   $("#start-karaoke").disabled = !project.working_audio;
+  $("#start-hint").hidden = !!project.working_audio;
   sel._ddSync?.();
   syncVersionSelect();
 }
@@ -394,6 +414,18 @@ async function loadLyrics() {
   $("#lyr-clear").hidden = true;
   $("#lyr-status").textContent = "";
   renderSpeakerColors();
+  // Read-only shared project: a locally picked lyrics set wins over the
+  // bundled one — it lives in localStorage, never on the server.
+  const localLyric = themeRO() ? userPrefs().lyrics : null;
+  if (localLyric?.words?.length) {
+    lyricWords = localLyric.words;
+    lyricLines = buildLines(lyricWords);
+    lyricSpeakers = [...new Set(lyricWords.map((w) => w.speaker).filter(Boolean))].sort();
+    $("#lyr-clear").hidden = false;
+    $("#lyr-status").textContent = `Lyrics: ${localLyric.provider || "local"} · ${lyricWords.length} words · saved locally${lyricSpeakers.length ? ` · ${lyricSpeakers.length} speakers` : ""}`;
+    renderSpeakerColors();
+    return;
+  }
   if (!project.lyrics_file) {
     $("#lyr-status").textContent = "No lyrics — find some above.";
     return;
@@ -414,8 +446,9 @@ async function loadLyrics() {
 const SPEAKER_PALETTE = ["#ff2b2b", "#2f7bff", "#22c55e", "#ff9f1c", "#a855f7", "#00c2ff", "#ff5cb1", "#8aff0a"];
 
 function speakerColorMap() {
-  const saved = project.karaoke_theme?.speakers || {};
-  const accent = project.karaoke_theme?.accent || "#ff2b2b";
+  const kt = effKt();
+  const saved = kt.speakers || {};
+  const accent = kt.accent || "#ff2b2b";
   const map = {};
   lyricSpeakers.forEach((sp, i) => {
     map[sp] = saved[sp] || SPEAKER_PALETTE[i % SPEAKER_PALETTE.length] || accent;
@@ -503,21 +536,35 @@ $("#lyr-search").addEventListener("click", async () => {
 $("#lyr-use").addEventListener("click", async () => {
   if (lyrSel < 0 || !lyrResults[lyrSel]) return;
   const { r } = lyrResults[lyrSel];
+  if (themeRO()) {
+    saveUserPrefs({ lyrics: { provider: r.provider, words: r.words } });
+    toast("Lyrics saved locally");
+    loadLyrics();
+    return;
+  }
   try {
     await api.post(`/projects/${id}/lyrics`, { provider: r.provider, words: r.words });
     toast("Lyrics saved"); load();
   } catch (e) { toast(e.message, true); }
 });
-$("#lyr-clear").addEventListener("click", async () => { await api.del(`/projects/${id}/lyrics`); load(); });
+$("#lyr-clear").addEventListener("click", async () => {
+  if (themeRO()) {
+    // Clear only the local pick — the bundled lyrics (if any) come back.
+    saveUserPrefs({ lyrics: null });
+    loadLyrics();
+    return;
+  }
+  await api.del(`/projects/${id}/lyrics`); load();
+});
 
 // ---- performance settings ----
 
 let lyricAnim = localStorage.getItem("ak-lyrics-anim") || "apple";
 
 function renderPerfSetup() {
-  const kt = project.karaoke_theme || {};
+  const kt = effKt();
   $("#perf-accent").value = kt.accent || "#ff2b2b";
-  $("#record-on-start").checked = !!project.record_on_start;
+  $("#record-on-start").checked = wantRecOnStart();
   document.querySelectorAll("#perf-setup [data-acc]").forEach((s) => {
     s.classList.toggle("active", s.dataset.acc === $("#perf-accent").value);
   });
@@ -540,6 +587,17 @@ document.querySelectorAll(".anim-btn").forEach((b) => {
 });
 
 async function saveKaraokeTheme(patchObj) {
+  if (themeRO()) {
+    // Read-only shared project — keep the theme per-user, don't touch meta.
+    const p = userPrefs();
+    if (patchObj.accent !== undefined) p.accent = patchObj.accent;
+    if (patchObj.speakers !== undefined) p.speakers = patchObj.speakers;
+    saveUserPrefs(p);
+    renderPerfSetup();
+    renderSpeakerColors();
+    applyPerfAccent();
+    return;
+  }
   const kt = { ...(project.karaoke_theme || {}), ...patchObj };
   try {
     await api.patch(`/projects/${id}`, { karaoke_theme: kt });
@@ -560,12 +618,16 @@ document.querySelectorAll("#perf-setup [data-acc]").forEach((s) => {
   });
 });
 $("#record-on-start").addEventListener("change", async (e) => {
+  if (themeRO()) {
+    saveUserPrefs({ recStart: e.target.checked });
+    return;
+  }
   try { await api.patch(`/projects/${id}`, { record_on_start: e.target.checked }); project.record_on_start = e.target.checked; }
   catch (err) { toast(err.message, true); }
 });
 
 function applyPerfAccent() {
-  const accent = project.karaoke_theme?.accent || "#ff2b2b";
+  const accent = effKt().accent || "#ff2b2b";
   // Apply globally so the whole UI (setup + perf) follows the song color.
   const root = document.documentElement;
   root.style.setProperty("--accent", accent);
@@ -822,7 +884,7 @@ function openPerf() {
   perfView.dataset.anim = lyricAnim;
   player.play().catch(() => {});
   updatePfTime();
-  if (project.record_on_start) startRec();
+  if (wantRecOnStart()) startRec();
 }
 function closePerf() {
   perfView.hidden = true;
@@ -1431,7 +1493,6 @@ async function extractCoverColor() {
 
 let autoThemed = false;
 async function autoTheme() {
-  if (project.library && !IS_ADMIN) return; // read-only: theme can't be saved
   const btn = $("#theme-auto");
   btn.disabled = true;
   const old = btn.textContent;
@@ -1458,16 +1519,14 @@ async function autoTheme() {
 }
 $("#theme-auto").addEventListener("click", autoTheme);
 function maybeAutoTheme() {
-  if (project.library && !IS_ADMIN) return;
-  if (!autoThemed && !(project.karaoke_theme?.accent)) autoTheme();
+  if (!autoThemed && !(effKt().accent)) autoTheme();
 }
 
 // Fill in missing per-speaker colors derived from the accent hue
 // (golden-angle rotation). Manual colors are never overwritten.
 async function ensureSpeakerTheme() {
-  if (project.library && !IS_ADMIN) return;
   if (!lyricSpeakers.length) return;
-  const kt = project.karaoke_theme || {};
+  const kt = effKt();
   if (!kt.accent) return; // autoTheme covers this case
   const saved = kt.speakers || {};
   if (lyricSpeakers.every((sp) => saved[sp])) return;
