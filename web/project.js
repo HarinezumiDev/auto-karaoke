@@ -46,11 +46,46 @@ const ICONS = {
 
 let project = null;
 const player = $("#player");
+// Server feature flags (from /api/health). null = unknown → show everything.
+let FEATURES = null;
+// Whether the auth token is configured server-side (null = unknown).
+let AUTH_CFG = null;
+// Verified admin: /api/stats is admin-only, so a 200 means real credentials.
+// LocalStorage may hold a stale session — never trust it for UI decisions.
+let IS_ADMIN = false;
+
+// Hide controls whose backing feature is disabled. Admin sessions bypass
+// flags server-side, so they keep the full UI.
+function applyFeatureVisibility() {
+  if (!FEATURES || IS_ADMIN) return;
+  const hide = (sel) => $(sel)?.classList.add("ro-hide");
+  if (!FEATURES.allow_separation) {
+    for (const s of ["#sep-btn", "#quality", "#sep-progress", "#quality-info"]) hide(s);
+  }
+  if (!FEATURES.allow_transcription) {
+    for (const s of ["#asr-btn", "#asr-model", "#asr-device", "#asr-diarize", "#asr-progress"]) hide(s);
+  }
+  if (!FEATURES.allow_auto_lyrics) {
+    for (const s of ["#lyr-search", "#lyr-use", "#lyr-results"]) hide(s);
+  }
+}
 
 // ================= setup =================
 
 async function load() {
-  const { project: p } = await api.get(`/projects/${id}`);
+  const [projRes, health, statsRes] = await Promise.all([
+    api.get(`/projects/${id}`),
+    api.get("/health").catch(() => null),
+    api.get("/stats").then(() => true).catch(() => false),
+  ]);
+  FEATURES = health?.features || null;
+  AUTH_CFG = health ? !!health.auth_token_configured : null;
+  IS_ADMIN = statsRes;
+  if (!IS_ADMIN && AK_SESSION) {
+    // Stale/expired session — drop it so other pages treat us as public too.
+    localStorage.removeItem("ak_admin_session");
+  }
+  const { project: p } = projRes;
   project = p;
   $("#title").textContent = p.title || p.id.slice(0, 8);
   if (p.library) {
@@ -60,14 +95,12 @@ async function load() {
     for (const s of ["#local-takes-panel", "#server-takes-panel", "#mixes-panel", "#record-row"]) {
       $(s)?.classList.add("ro-hide");
     }
-    if (AK_SESSION) {
-      // Admin edit mode: processing only — no personal karaoke controls.
-      for (const s of ["#start-row", "#fx-row"]) $(s)?.classList.add("ro-hide");
-    } else {
+    if (!IS_ADMIN) {
       applyReadOnly();
     }
   }
   document.title = `${p.title || "project"} — auto-karaoke`;
+  $("#export-btn").hidden = !(IS_ADMIN || AUTH_CFG === false);
   $("#meta-artist").value = p.artist || "";
   $("#meta-title").value = p.title || "";
   $("#lyr-artist").value = p.artist || "";
@@ -83,6 +116,7 @@ async function load() {
   renderLocalTakes();
   renderTakes();
   renderMixes();
+  applyFeatureVisibility();
   resumeJobWatch();
 }
 
@@ -94,7 +128,7 @@ function renderBadges() {
   if (project.vocals) items.push(["vocals stem", 1]);
   if (project.lyrics_file) items.push(["lyrics", 1]);
   if (project.subtitles_file) items.push(["subtitles", 1]);
-  if (project.library) items.push([AK_SESSION ? "library" : "library · read-only", 0]);
+  if (project.library) items.push([IS_ADMIN ? "library" : "library · read-only", 0]);
   b.innerHTML = items.map(([t, on]) => `<span class="badge${on ? " on" : ""}">${t}</span>`).join("");
 }
 
@@ -141,6 +175,20 @@ function renderSources() {
 }
 
 $("#source-select").addEventListener("change", () => setPlayerSource($("#source-select").value));
+$("#export-btn").addEventListener("click", async () => {
+  const btn = $("#export-btn"), bar = $("#export-progress");
+  btn.disabled = true;
+  try {
+    const { job_id } = await api.post(`/projects/${id}/export`, {});
+    watchJob(job_id, bar, () => {
+      btn.disabled = false;
+      location.href = withToken(`/api/projects/${id}/export?job_id=${job_id}`);
+    }, () => { btn.disabled = false; });
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  }
+});
 $("#meta-save").addEventListener("click", async () => {
   try {
     await api.patch(`/projects/${id}`, { title: $("#meta-title").value, artist: $("#meta-artist").value });
@@ -152,7 +200,7 @@ $("#meta-save").addEventListener("click", async () => {
 
 const watchedJobs = new Set();
 
-function watchJob(jobId, bar, onDone) {
+function watchJob(jobId, bar, onDone, onError) {
   if (watchedJobs.has(jobId)) return;
   watchedJobs.add(jobId);
   bar.hidden = false;
@@ -188,6 +236,7 @@ function watchJob(jobId, bar, onDone) {
       label.classList.add("job-err");
       $("#job-status").textContent = "";
       toast(`Job failed: ${err || "unknown"}`, true);
+      onError && onError(err);
     }
   };
   const applyJob = (job) => {
@@ -225,16 +274,22 @@ async function resumeJobWatch() {
       .filter((j) => j.status === "queued" || j.status === "running")
       .sort((a, b) => b.created_at - a.created_at)[0];
     if (active) {
-      const bar = active.kind === "transcribe" ? $("#asr-progress") : $("#sep-progress");
-      watchJob(active.id, bar, () => load());
+      const barFor = { transcribe: $("#asr-progress"), export: $("#export-progress") }[active.kind] || $("#sep-progress");
+      if (["separation", "transcribe", "export"].includes(active.kind)) {
+        watchJob(active.id, barFor, () => {
+          if (active.kind === "export") {
+            location.href = withToken(`/api/projects/${id}/export?job_id=${active.id}`);
+          } else load();
+        });
+      }
       return;
     }
     // No active job: show a recent failure persistently (toasts are transient).
     const failed = mine
       .filter((j) => j.status === "error" && Date.now() / 1000 - j.created_at < 3600)
       .sort((a, b) => b.created_at - a.created_at)[0];
-    if (failed) {
-      const bar = failed.kind === "transcribe" ? $("#asr-progress") : $("#sep-progress");
+    if (failed && ["separation", "transcribe", "export"].includes(failed.kind)) {
+      const bar = { transcribe: $("#asr-progress"), export: $("#export-progress") }[failed.kind] || $("#sep-progress");
       let label = bar.parentElement.querySelector(".job-label");
       if (!label) {
         label = document.createElement("span");
@@ -551,13 +606,15 @@ async function renderLocalTakes() {
   for (const t of takes) {
     const li = document.createElement("li");
     const url = URL.createObjectURL(t.blob);
+    const canUpload = !FEATURES || FEATURES.allow_uploads || IS_ADMIN;
     li.innerHTML = `
       <span class="title">take ${t.id.slice(0, 8)} <span class="meta">${fmt(t.durationMs)}</span></span>
       <audio controls preload="none" src="${url}" style="height:30px;width:220px"></audio>
-      <button class="primary" data-up>Upload</button>
+      ${canUpload ? `<button class="primary" data-up>Upload</button>` : ""}
       <button data-dl title="download">${ICONS.dl}</button>
       <button data-del title="delete">${ICONS.x}</button>`;
-    li.querySelector("[data-up]").onclick = async (e) => {
+    const upBtn = li.querySelector("[data-up]");
+    if (upBtn) upBtn.onclick = async (e) => {
       e.target.disabled = true; e.target.textContent = "…";
       try {
         const fd = new FormData();
@@ -584,13 +641,15 @@ function renderTakes() {
   $("#takes-empty").style.display = project.takes?.length ? "none" : "";
   (project.takes || []).forEach((t) => {
     const li = document.createElement("li");
+    const canUpload = !FEATURES || FEATURES.allow_uploads || IS_ADMIN;
     li.innerHTML = `
       <span class="title">take ${t.id.slice(0, 8)} <span class="meta">${fmt(t.duration_ms)}</span></span>
       <button data-play title="play">${ICONS.play}</button>
-      <button class="primary" data-mix ${project.instrumental ? "" : "disabled"}>Mix</button>
+      ${canUpload ? `<button class="primary" data-mix ${project.instrumental ? "" : "disabled"}>Mix</button>` : ""}
       <button data-del title="delete">${ICONS.x}</button>`;
     li.querySelector("[data-play]").onclick = () => { player.src = fileUrl(t.file); player.play(); };
-    li.querySelector("[data-mix]").onclick = async (e) => {
+    const mixBtn = li.querySelector("[data-mix]");
+    if (mixBtn) mixBtn.onclick = async (e) => {
       const btn = e.target; btn.disabled = true;
       try { await api.post(`/projects/${id}/mix`, { take_id: t.id }); toast("Mixed"); load(); }
       catch (err) { toast(err.message, true); btn.disabled = false; }
@@ -797,6 +856,7 @@ let pfRows = [];      // [{el, spans[]}]
 let pfCurIdx = -2;    // line index currently centered
 let pfStripBuilt = false;
 let pfInstantScroll = false;
+let pfIntroEnd = 0;   // first lyric start — end of the instrumental intro
 
 const pfMeasure = document.createElement("canvas").getContext("2d");
 // Fit each line's font size so it fills the available width (short lines → bigger).
@@ -817,15 +877,10 @@ function buildPfStrip() {
   strip.style.transition = "";
   pfInstantScroll = true;
   const colors = speakerColorMap();
-  // Subtle marker for the instrumental intro: only when the first line
-  // starts noticeably after t=0. Not part of pfRows — purely decorative.
-  const firstStart = lyricLines?.[0]?.start ?? 0;
-  if (firstStart > 1.0) {
-    const intro = document.createElement("div");
-    intro.className = "pf-intro";
-    intro.innerHTML = `<i></i><span>intro · ${fmtT(firstStart)}</span><i></i>`;
-    strip.appendChild(intro);
-  }
+  // Instrumental intro = 0 → first lyric line; shown as a segment on the
+  // seek timeline (see updatePfIntro), not as a row in the lyric strip.
+  pfIntroEnd = lyricLines?.[0]?.start ?? 0;
+  updatePfIntro();
   pfRows = (lyricLines || []).map((line) => {
     const row = document.createElement("div");
     row.className = "pf-row";
@@ -845,7 +900,22 @@ function buildPfStrip() {
   });
   pfStripBuilt = pfRows.length > 0;
   pfCurIdx = -2;
+  updatePfIntro();
 }
+
+// Size the intro segment on the seek bar: 0 → first lyric line.
+function updatePfIntro() {
+  const seg = $("#pf-intro-seg");
+  const dur = player.duration;
+  if (!pfStripBuilt || !(dur > 0) || pfIntroEnd <= 1.0) {
+    seg.hidden = true;
+    return;
+  }
+  seg.hidden = false;
+  seg.style.width = `${Math.min(100, (pfIntroEnd / dur) * 100)}%`;
+}
+player.addEventListener("loadedmetadata", updatePfIntro);
+player.addEventListener("durationchange", updatePfIntro);
 
 function clearPfStrip() {
   $("#pf-strip").innerHTML = "";
@@ -1134,7 +1204,7 @@ async function extractCoverColor() {
 
 let autoThemed = false;
 async function autoTheme() {
-  if (project.library && !AK_SESSION) return; // read-only: theme can't be saved
+  if (project.library && !IS_ADMIN) return; // read-only: theme can't be saved
   const btn = $("#theme-auto");
   btn.disabled = true;
   const old = btn.textContent;
@@ -1161,14 +1231,14 @@ async function autoTheme() {
 }
 $("#theme-auto").addEventListener("click", autoTheme);
 function maybeAutoTheme() {
-  if (project.library && !AK_SESSION) return;
+  if (project.library && !IS_ADMIN) return;
   if (!autoThemed && !(project.karaoke_theme?.accent)) autoTheme();
 }
 
 // Fill in missing per-speaker colors derived from the accent hue
 // (golden-angle rotation). Manual colors are never overwritten.
 async function ensureSpeakerTheme() {
-  if (project.library && !AK_SESSION) return;
+  if (project.library && !IS_ADMIN) return;
   if (!lyricSpeakers.length) return;
   const kt = project.karaoke_theme || {};
   if (!kt.accent) return; // autoTheme covers this case

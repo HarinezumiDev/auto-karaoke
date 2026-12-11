@@ -45,6 +45,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/projects/{id}/files/{*path}", get(api::projects::get_file))
         .route(
+            "/projects/{id}/export",
+            get(api::projects::export_download).post(api::projects::export),
+        )
+        .route(
             "/jobs",
             get(api::jobs::list),
         )

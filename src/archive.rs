@@ -100,6 +100,84 @@ fn strip_common_root(dest: &Path, written: &[PathBuf]) -> ApiResult<PathBuf> {
     Ok(dest.to_path_buf())
 }
 
+/// Total uncompressed size of all regular files under `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+const REPORT_EVERY: u64 = 4 << 20; // 4 MiB
+
+/// Write the whole project dir into a zip at `out`. Entry names are
+/// relative paths with forward slashes — compatible with extract_archive.
+/// `on_progress` receives (uncompressed bytes packed, total bytes),
+/// throttled to at most one call per REPORT_EVERY bytes.
+pub fn write_archive(
+    dir: &Path,
+    out: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> ApiResult<()> {
+    use std::io::Write;
+    let total = dir_bytes(dir);
+    let file = std::fs::File::create(out)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let mut written = 0u64;
+    let mut last_report = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(dir)
+                .map_err(|_| ApiError::BadRequest("export path escape".into()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            zip.start_file(rel, opts)
+                .map_err(|e| ApiError::BadRequest(format!("zip write failed: {e}")))?;
+            let mut src = std::fs::File::open(&p)?;
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                zip.write_all(&buf[..n])?;
+                written += n as u64;
+                if written - last_report >= REPORT_EVERY || written >= total {
+                    last_report = written;
+                    on_progress(written, total);
+                }
+            }
+        }
+    }
+    zip.finish()
+        .map_err(|e| ApiError::BadRequest(format!("zip finalize failed: {e}")))?;
+    on_progress(total, total);
+    Ok(())
+}
+
 /// Find the first audio file under `root` (depth-first, deterministic order).
 pub fn find_audio(root: &Path) -> Option<PathBuf> {
     const EXTS: &[&str] = &["wav", "mp3", "m4a", "flac", "ogg", "aac", "opus", "aiff"];

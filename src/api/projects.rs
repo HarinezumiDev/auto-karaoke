@@ -372,6 +372,162 @@ pub async fn update_meta(
     Ok(Json(json!({ "project": meta })))
 }
 
+fn export_allowed(state: &AppState, admin: Option<&AdminSession>) -> ApiResult<()> {
+    // Admin only — but when no auth token is configured the server is open
+    // and everyone is effectively admin (same as feature-flag bypass).
+    if admin.is_none() && state.config.auth_token.is_some() {
+        return Err(ApiError::Forbidden("admin only".into()));
+    }
+    Ok(())
+}
+
+fn export_zip_path(state: &AppState, job_id: &str) -> std::path::PathBuf {
+    state.config.data_dir.join("tmp").join("exports").join(format!("{job_id}.zip"))
+}
+
+fn export_filename(meta: &ProjectMeta, id: &str) -> String {
+    let t = meta.title.trim();
+    if t.is_empty() {
+        return format!("{id}.zip");
+    }
+    let safe: String = t
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' })
+        .take(80)
+        .collect();
+    format!("{safe}.zip")
+}
+
+async fn stream_zip(path: std::path::PathBuf, filename: String) -> ApiResult<Response> {
+    let file = tokio::fs::File::open(&path).await?;
+    use tokio::io::AsyncReadExt;
+    let stream = futures::stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 256 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) | Err(_) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buf)), f))
+            }
+        }
+    });
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+/// POST /api/projects/{id}/export — pack the project into a zip as a job
+/// (real packing progress). The finished archive is fetched via
+/// GET /api/projects/{id}/export?job_id=… — uploadable to another server.
+pub async fn export(
+    State(state): State<AppState>,
+    admin: Option<Extension<AdminSession>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    export_allowed(&state, admin.as_deref())?;
+    project_dir(&state, &id)?;
+
+    let job_id = crate::api::jobs::create_job(&state, "export", Some(id.clone()), json!({})).await;
+    let state2 = state.clone();
+    let id2 = id.clone();
+    let job_id2 = job_id.clone();
+    tokio::spawn(async move {
+        let result = run_export(&state2, &job_id2, &id2).await;
+        match result {
+            Ok(()) => {
+                crate::api::jobs::finish_job(&state2, &job_id2, crate::jobs::JobStatus::Done, Some(json!({})), None).await;
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(export_zip_path(&state2, &job_id2)).await;
+                crate::api::jobs::finish_job(&state2, &job_id2, crate::jobs::JobStatus::Error, None, Some(e.to_string())).await;
+            }
+        }
+    });
+    Ok(Json(json!({ "job_id": job_id })))
+}
+
+/// GET /api/projects/{id}/export?job_id=… — download the packed zip.
+pub async fn export_download(
+    State(state): State<AppState>,
+    admin: Option<Extension<AdminSession>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Response> {
+    export_allowed(&state, admin.as_deref())?;
+    let dir = project_dir(&state, &id)?;
+    let job_id = q.get("job_id").ok_or_else(|| {
+        ApiError::BadRequest("export runs as a job — POST first, then GET ?job_id=".into())
+    })?;
+    {
+        let jobs = state.jobs.lock().await;
+        let job = jobs.get(job_id).ok_or(ApiError::NotFound)?;
+        if job.kind != "export" || job.project_id.as_deref() != Some(id.as_str()) {
+            return Err(ApiError::NotFound);
+        }
+        if job.status != crate::jobs::JobStatus::Done {
+            return Err(ApiError::BadRequest(format!("export job is {:?}", job.status)));
+        }
+    }
+    let meta = storage::load_meta(&dir)?;
+    let path = export_zip_path(&state, job_id);
+    if !path.is_file() {
+        return Err(ApiError::NotFound);
+    }
+    stream_zip(path, export_filename(&meta, &id)).await
+}
+
+async fn run_export(state: &AppState, job_id: &str, id: &str) -> ApiResult<()> {
+    let dir = project_dir(state, id)?;
+    crate::api::jobs::update_job(state, job_id, 0.02, "scanning project").await;
+
+    let exports_dir = state.config.data_dir.join("tmp").join("exports");
+    tokio::fs::create_dir_all(&exports_dir).await?;
+    // GC zips from finished exports older than an hour.
+    if let Ok(mut rd) = tokio::fs::read_dir(&exports_dir).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let p = e.path();
+            if let Ok(m) = e.metadata().await {
+                if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600) {
+                    let _ = tokio::fs::remove_file(&p).await;
+                }
+            }
+        }
+    }
+    let out = export_zip_path(state, job_id);
+
+    // Bridge sync packing progress into job updates.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let dir2 = dir.clone();
+    let out2 = out.clone();
+    let pack = tokio::task::spawn_blocking(move || {
+        crate::archive::write_archive(&dir2, &out2, &mut |w, t| {
+            let _ = tx.send((w, t));
+        })
+    });
+    let mut last_stage = String::new();
+    while let Some((w, t)) = rx.recv().await {
+        if t > 0 {
+            let frac = (w as f64 / t as f64).clamp(0.0, 1.0) as f32;
+            let stage = format!("packing — {}%", (frac * 100.0).round() as u32);
+            if stage != last_stage {
+                last_stage = stage.clone();
+                crate::api::jobs::update_job(state, job_id, 0.05 + frac * 0.9, &stage).await;
+            }
+        }
+    }
+    pack.await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("export task failed: {e}")))??;
+    Ok(())
+}
+
 pub async fn get_file(
     State(state): State<AppState>,
     Path(params): Path<std::collections::HashMap<String, String>>,

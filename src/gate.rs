@@ -106,24 +106,36 @@ pub async fn feature_gate(
     if path == "/auth/login" || path == "/auth/logout" {
         return Ok(next.run(req).await);
     }
-
-    let is_write = method != Method::GET && method != Method::HEAD && method != Method::OPTIONS;
-    if is_write && !f.allow_uploads {
-        return Err(ApiError::Forbidden("uploads are disabled".into()));
+    // Reads and edits of your own projects (meta, theme, lyrics pick, take
+    // delete, project delete) are always allowed — feature flags only gate
+    // the heavy/content-creating routes below. library_gate still protects
+    // shared library projects.
+    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
+        return Ok(next.run(req).await);
     }
-    if method == Method::POST {
-        if path.ends_with("/separate") && !f.allow_separation {
-            return Err(ApiError::Forbidden("separation is disabled".into()));
-        }
-        if path.ends_with("/transcribe") && !f.allow_transcription {
-            return Err(ApiError::Forbidden("transcription is disabled".into()));
-        }
-        if path == "/lyrics/lookup" && !f.allow_auto_lyrics {
-            return Err(ApiError::Forbidden("auto lyrics are disabled".into()));
-        }
-        if (path == "/resolve-url" || path == "/projects/from-url") && !f.allow_youtube {
-            return Err(ApiError::Forbidden("youtube ingest is disabled".into()));
-        }
+
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let last = segs.last().copied().unwrap_or("");
+    let project_sub = segs.len() >= 3 && segs[0] == "projects";
+
+    let (blocked, what) = if path == "/lyrics/lookup" {
+        (!f.allow_auto_lyrics, "auto lyrics are disabled")
+    } else if path == "/resolve-url" || path == "/projects/from-url" {
+        (!f.allow_youtube, "youtube ingest is disabled")
+    } else if project_sub && last == "separate" {
+        (!f.allow_separation, "separation is disabled")
+    } else if project_sub && last == "transcribe" {
+        (!f.allow_transcription, "transcription is disabled")
+    } else if path == "/projects/upload"
+        || (path == "/projects" && method == Method::POST)
+        || (project_sub && method == Method::POST && (last == "takes" || last == "mix"))
+    {
+        (!f.allow_uploads, "uploads are disabled")
+    } else {
+        (false, "")
+    };
+    if blocked {
+        return Err(ApiError::Forbidden(what.into()));
     }
     Ok(next.run(req).await)
 }
@@ -145,6 +157,11 @@ pub async fn library_gate(
     let mut segs = req.uri().path().trim_start_matches('/').split('/');
     if segs.next() == Some("projects") {
         if let Some(id) = segs.next() {
+            // Export only reads the project dir (packs to tmp/) — it does not
+            // modify the library, so it isn't a library write.
+            if segs.next() == Some("export") {
+                return Ok(next.run(req).await);
+            }
             if let Some(dir) = state.resolve_project_dir(id) {
                 if state.is_library_dir(&dir) {
                     return Err(ApiError::Forbidden(

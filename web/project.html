@@ -32,6 +32,8 @@
     <a href="/" class="back" id="back-link" title="back"><svg viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg></a>
     <h1 id="title">project</h1>
     <span id="job-status" class="health"></span>
+    <button id="export-btn" class="ghost" hidden title="download project as .zip">⇩ zip</button>
+    <div id="export-progress" class="progress" hidden style="width:140px;align-self:center"><div></div></div>
     <div class="themes">
       <span class="swatch sw-crimson" data-theme="crimson" title="crimson"></span>
       <span class="swatch sw-azure" data-theme="azure" title="azure"></span>
@@ -191,7 +193,7 @@
     <div class="pf-bottom">
       <div class="pf-time">
         <span id="pf-cur">0:00</span>
-        <div class="pf-seek" id="pf-seek"><div class="pf-seek-fill" id="pf-seek-fill"></div></div>
+        <div class="pf-seek" id="pf-seek"><div class="pf-intro-seg" id="pf-intro-seg" hidden><span>intro</span></div><div class="pf-seek-fill" id="pf-seek-fill"></div></div>
         <span id="pf-dur">0:00</span>
       </div>
       <div class="pf-controls">

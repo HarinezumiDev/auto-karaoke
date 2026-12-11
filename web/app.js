@@ -81,6 +81,26 @@ function escapeHtml(s) {
 
 // --- ingest ---
 
+// Server feature flags + verified admin: /api/stats is admin-only, so a 200
+// means real credentials. localStorage may hold a stale session — never
+// trust it for UI decisions.
+Promise.all([
+  api.get("/health").catch(() => null),
+  api.get("/stats").then(() => true).catch(() => false),
+]).then(([h, isAdmin]) => {
+  if (!isAdmin && AK_SESSION) {
+    // const — headers may keep sending the stale id this load; the server
+    // rejects it anyway. Clearing storage fixes the next page load.
+    localStorage.removeItem("ak_admin_session");
+  }
+  if (isAdmin) return;
+  const f = h?.features;
+  if (!f) return;
+  if (!f.allow_uploads) $("#dropzone").hidden = true;
+  if (!f.allow_youtube) $("#yt-form").hidden = true;
+  if (!f.allow_uploads && !f.allow_youtube) $("#ingest").hidden = true;
+});
+
 const dz = $("#dropzone");
 const fi = $("#file-input");
 dz.addEventListener("click", () => fi.click());

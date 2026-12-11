@@ -616,13 +616,15 @@ input[type="color"] {
 }
 .lib-badges { display: flex; gap: 5px; }
 
-/* instrumental intro marker on the karaoke strip */
-.pf-intro {
-  height: 30px; display: flex; align-items: center; gap: 12px;
-  opacity: .5; user-select: none;
+/* instrumental intro segment on the karaoke timeline */
+.pf-intro-seg {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 0;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-right: 1px solid var(--accent);
+  pointer-events: none;
 }
-.pf-intro i { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--line) 30%, var(--line) 70%, transparent); }
-.pf-intro span {
-  font-size: 10px; font-weight: 700; letter-spacing: .3em; text-transform: uppercase;
+.pf-intro-seg span {
+  position: absolute; left: 3px; bottom: calc(100% + 4px);
+  font-size: 9px; font-weight: 700; letter-spacing: .25em; text-transform: uppercase;
   color: var(--muted); white-space: nowrap;
 }

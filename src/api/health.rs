@@ -26,5 +26,13 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Json<serde_json:
             "python3": python3,
         },
         "data_dir": state.config.data_dir,
+        "auth_token_configured": state.config.auth_token.is_some(),
+        "features": {
+            "allow_uploads": state.config.features.allow_uploads,
+            "allow_separation": state.config.features.allow_separation,
+            "allow_transcription": state.config.features.allow_transcription,
+            "allow_auto_lyrics": state.config.features.allow_auto_lyrics,
+            "allow_youtube": state.config.features.allow_youtube,
+        },
     })))
 }
