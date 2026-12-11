@@ -61,10 +61,25 @@ async fn main() -> Result<()> {
         });
     }
     let app = server::router(state);
-
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("auto-karaoke listening on http://{addr}");
-    axum::serve(listener, app).await?;
+
+    if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to load TLS cert/key: {e}"))?;
+        tracing::info!("auto-karaoke listening on https://{addr}");
+        use std::net::ToSocketAddrs;
+        let sock = (config.host.as_str(), config.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("cannot resolve {}", config.host))?;
+        axum_server::bind_rustls(sock, tls)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        tracing::info!("auto-karaoke listening on http://{addr}");
+        axum::serve(listener, app).await?;
+    }
     Ok(())
 }

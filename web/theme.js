@@ -30,4 +30,32 @@
       apply();
     }
   };
+
+  // Site identity from [site] in config.toml — replaces the default
+  // "auto-karaoke" branding in titles, splash and headers.
+  fetch("/api/health").then((r) => (r.ok ? r.json() : null)).then((h) => {
+    const site = h?.site || {};
+    const name = (site.name || "").trim();
+    const tagline = (site.tagline || "").trim();
+    if (name) window.akSiteName = name;
+    if (!name && !tagline) return;
+    if (name) {
+      document.title = document.title.replace(/auto-karaoke/gi, name);
+      document.querySelectorAll(".sp-title").forEach((el) => {
+        if (/auto-?karaoke/i.test(el.textContent)) el.textContent = name.toUpperCase();
+      });
+      document.querySelectorAll("h1").forEach((el) => {
+        if (el.textContent.trim().toLowerCase() === "auto-karaoke") el.textContent = name;
+      });
+    }
+    if (tagline) {
+      const h1 = document.querySelector("header h1");
+      if (h1 && !document.querySelector(".site-tagline")) {
+        const d = document.createElement("div");
+        d.className = "site-tagline";
+        d.textContent = tagline;
+        h1.after(d);
+      }
+    }
+  }).catch(() => {});
 })();

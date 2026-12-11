@@ -99,7 +99,7 @@ async function load() {
       applyReadOnly();
     }
   }
-  document.title = `${p.title || "project"} — auto-karaoke`;
+  document.title = `${p.title || "project"} — ${window.akSiteName || "auto-karaoke"}`;
   $("#export-btn").hidden = !(IS_ADMIN || AUTH_CFG === false);
   $("#meta-artist").value = p.artist || "";
   $("#meta-title").value = p.title || "";

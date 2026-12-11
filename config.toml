@@ -4,6 +4,10 @@
 [server]
 host = "127.0.0.1"   # use "0.0.0.0" to expose on LAN — set auth.token first
 port = 8080
+# HTTPS: point both at PEM files (e.g. from Let's Encrypt). When set, the
+# server speaks TLS instead of plain HTTP. Either both or neither.
+# tls_cert = "/etc/letsencrypt/live/example.com/fullchain.pem"
+# tls_key  = "/etc/letsencrypt/live/example.com/privkey.pem"
 
 [data]
 dir = "data"        # projects, jobs, models, venv, caches
@@ -35,3 +39,9 @@ session_ttl_secs = 43200
 [library]
 # Extra dir with ready-made projects, merged into the project list (read-only for users).
 path = "data/library"
+
+[site]
+# Public identity shown in the UI — header, page titles, splash screen.
+# name replaces "auto-karaoke" everywhere; tagline is an optional subtitle.
+# name = "My Karaoke"
+# tagline = "sing along at home"

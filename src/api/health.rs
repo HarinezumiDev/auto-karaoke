@@ -27,6 +27,10 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Json<serde_json:
         },
         "data_dir": state.config.data_dir,
         "auth_token_configured": state.config.auth_token.is_some(),
+        "site": {
+            "name": state.config.site_name,
+            "tagline": state.config.site_tagline,
+        },
         "features": {
             "allow_uploads": state.config.features.allow_uploads,
             "allow_separation": state.config.features.allow_separation,

@@ -13,6 +13,10 @@ pub struct Config {
     pub auth_token: Option<String>,
     pub session_ttl_secs: u64,
     pub library_dir: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub site_name: Option<String>,
+    pub site_tagline: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +59,8 @@ struct FileConfig {
     auth: AuthSection,
     #[serde(default)]
     library: LibrarySection,
+    #[serde(default)]
+    site: SiteSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,6 +69,12 @@ struct ServerSection {
     host: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    /// PEM certificate chain file — set together with tls_key to serve HTTPS.
+    #[serde(default)]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key file for tls_cert.
+    #[serde(default)]
+    tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -147,6 +159,17 @@ struct LibrarySection {
     path: Option<PathBuf>,
 }
 
+/// Public site identity shown in the UI (header, titles, splash).
+#[derive(Debug, Default, Deserialize)]
+struct SiteSection {
+    /// Display name replacing "auto-karaoke". Empty = default.
+    #[serde(default)]
+    name: Option<String>,
+    /// Optional one-line description shown under the site name.
+    #[serde(default)]
+    tagline: Option<String>,
+}
+
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         let path = std::env::var("AK_CONFIG").unwrap_or_else(|_| "config.toml".into());
@@ -179,6 +202,10 @@ impl Config {
             auth_token: file.auth.token.filter(|t| !t.trim().is_empty()),
             session_ttl_secs: file.auth.session_ttl_secs.max(60),
             library_dir: file.library.path,
+            tls_cert: file.server.tls_cert,
+            tls_key: file.server.tls_key,
+            site_name: file.site.name.filter(|s| !s.trim().is_empty()),
+            site_tagline: file.site.tagline.filter(|s| !s.trim().is_empty()),
         };
 
         // Env vars override the file (secrets / quick tweaks).
@@ -187,7 +214,14 @@ impl Config {
         if let Ok(v) = std::env::var("AK_DATA_DIR") { cfg.data_dir = PathBuf::from(v); }
         if let Ok(v) = std::env::var("AK_WEB_DIR") { cfg.web_dir = PathBuf::from(v); }
         if let Ok(v) = std::env::var("AK_TOKEN") { cfg.auth_token = Some(v).filter(|t| !t.is_empty()); }
+        if let Ok(v) = std::env::var("AK_TLS_CERT") { cfg.tls_cert = Some(PathBuf::from(v)); }
+        if let Ok(v) = std::env::var("AK_TLS_KEY") { cfg.tls_key = Some(PathBuf::from(v)); }
+        if let Ok(v) = std::env::var("AK_SITE_NAME") { cfg.site_name = Some(v).filter(|s| !s.trim().is_empty()); }
+        if let Ok(v) = std::env::var("AK_SITE_TAGLINE") { cfg.site_tagline = Some(v).filter(|s| !s.trim().is_empty()); }
         if let Ok(v) = std::env::var("AK_CONFIG") { let _ = v; }
+        if cfg.tls_cert.is_some() != cfg.tls_key.is_some() {
+            anyhow::bail!("TLS requires both server.tls_cert and server.tls_key");
+        }
         Ok(cfg)
     }
 
